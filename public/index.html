@@ -66,6 +66,18 @@
     </form>
 
     <section id="status" class="my-6 font-semibold"></section>
+    <section id="progress-wrap" class="my-4 hidden">
+      <div class="bg-white border border-neutral-200 rounded-lg p-4">
+        <div class="flex items-center justify-between text-sm mb-2">
+          <p class="font-semibold text-neutral-700">Migration Progress</p>
+          <p id="progress-text" class="text-neutral-700">0%</p>
+        </div>
+        <div class="w-full h-3 bg-neutral-200 rounded-full overflow-hidden">
+          <div id="progress-bar" class="h-full bg-neutral-800 transition-all duration-500 ease-out" style="width: 0%;"></div>
+        </div>
+        <p id="progress-meta" class="mt-2 text-xs text-neutral-600"></p>
+      </div>
+    </section>
     <section id="summary" class="my-4 text-sm text-neutral-700"></section>
     <section id="results" class="results"></section>
   </main>

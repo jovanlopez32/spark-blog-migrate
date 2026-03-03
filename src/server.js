@@ -19,6 +19,9 @@ const REQUEST_POLICY = {
   maxBackoffMs: 45000,
   requestTimeoutMs: 45000,
 };
+const AUTH_FAILURE_STATUSES = new Set([401, 403]);
+const ASSET_METHOD_STATUSES = new Set([404, 405, 501]);
+const ASSET_PRECHECK_HARD_DISABLE_STATUSES = new Set([404, 501]);
 
 const FIXED_CONFIG = {
   cmsBaseUrl: "https://squidex-rsp.ari.production.ldv-svcs.live",
@@ -50,6 +53,23 @@ app.use(express.static(path.join(__dirname, "..", "public")));
 
 function createMigrationId() {
   return `mig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function normalizeMigrationId(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+
+  const value = raw.trim();
+  if (!value) {
+    return "";
+  }
+
+  if (!/^[a-zA-Z0-9-_]{6,80}$/.test(value)) {
+    return "";
+  }
+
+  return value;
 }
 
 function log(level, migrationId, message, meta = null) {
@@ -242,6 +262,269 @@ function isDuplicateSlugError(parsedError) {
   );
 }
 
+function isAuthFailure(parsedError) {
+  if (!parsedError) {
+    return false;
+  }
+
+  return AUTH_FAILURE_STATUSES.has(parsedError.status || 0);
+}
+
+function isLikelyAssetEndpointError(parsedError) {
+  if (!parsedError) {
+    return false;
+  }
+
+  return ASSET_METHOD_STATUSES.has(parsedError.status || 0);
+}
+
+function isScriptSyntaxPayloadError(parsedError) {
+  if (!parsedError || (parsedError.status || 0) !== 400) {
+    return false;
+  }
+
+  const text = `${String(parsedError.message || "").toLowerCase()} ${safeJsonString(
+    parsedError.details
+  )}`;
+
+  return (
+    text.includes("failed to execute script") &&
+    (text.includes("unexpected token") || text.includes("javascript error"))
+  );
+}
+
+function deepClone(value) {
+  return JSON.parse(JSON.stringify(value || {}));
+}
+
+function sanitizeTextForScript(value) {
+  if (typeof value !== "string") {
+    return value;
+  }
+
+  return value
+    .replace(/\u2018/g, "'")
+    .replace(/\u2019/g, "'")
+    .replace(/\u2028/g, " ")
+    .replace(/\u2029/g, " ")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeHtmlForScript(html) {
+  const wrapperId = "__sanitize_html_root__";
+  const $ = cheerio.load(`<div id="${wrapperId}"></div>`);
+  const root = $(`#${wrapperId}`);
+  root.html(html || "");
+
+  root.find("script, style, iframe, object, embed").remove();
+  root.find("*").each((_, element) => {
+    const el = $(element);
+    Object.keys(element.attribs || {}).forEach((attrName) => {
+      const attr = String(attrName || "").toLowerCase();
+      if (
+        attr === "style" ||
+        attr === "class" ||
+        attr === "id" ||
+        attr.startsWith("data-") ||
+        attr.startsWith("on")
+      ) {
+        el.removeAttr(attrName);
+      }
+    });
+  });
+
+  return sanitizeTextForScript(root.html() || "");
+}
+
+function sanitizePayloadStrings(payload) {
+  const output = deepClone(payload);
+
+  for (const fieldName of Object.keys(output)) {
+    const localized = output[fieldName];
+    if (!localized || typeof localized !== "object") {
+      continue;
+    }
+
+    for (const localeKey of Object.keys(localized)) {
+      const localeValue = localized[localeKey];
+      if (typeof localeValue === "string") {
+        localized[localeKey] = sanitizeTextForScript(localeValue);
+      } else if (Array.isArray(localeValue)) {
+        localized[localeKey] = localeValue.map((item) =>
+          typeof item === "string" ? sanitizeTextForScript(item) : item
+        );
+      }
+    }
+  }
+
+  return output;
+}
+
+function buildMinimalPayload({
+  payload,
+  fieldMap,
+  imageFieldName,
+}) {
+  const minimal = {};
+  const requiredSourceKeys = ["title", "slug", "shortText", "displayDate"];
+
+  requiredSourceKeys.forEach((sourceKey) => {
+    const fieldName = String(fieldMap?.[sourceKey] || "").trim();
+    if (fieldName && payload[fieldName]) {
+      minimal[fieldName] = deepClone(payload[fieldName]);
+    }
+  });
+
+  if (imageFieldName && payload[imageFieldName]) {
+    minimal[imageFieldName] = deepClone(payload[imageFieldName]);
+  }
+
+  return minimal;
+}
+
+function buildContentPayloadVariants({
+  payload,
+  bodyFieldName,
+  locale,
+  fieldMap,
+  imageFieldName,
+}) {
+  const original = deepClone(payload);
+  const variants = [{ label: "original", payload: original }];
+
+  if (bodyFieldName && original[bodyFieldName]?.[locale]) {
+    const sanitizedRichText = sanitizePayloadStrings(original);
+    sanitizedRichText[bodyFieldName][locale] = sanitizeHtmlForScript(
+      sanitizedRichText[bodyFieldName][locale]
+    );
+    variants.push({
+      label: "sanitized-richtext",
+      payload: sanitizedRichText,
+    });
+
+    const withoutBody = deepClone(sanitizedRichText);
+    delete withoutBody[bodyFieldName];
+    variants.push({
+      label: "without-body",
+      payload: withoutBody,
+    });
+  }
+
+  const minimal = sanitizePayloadStrings(
+    buildMinimalPayload({
+      payload: original,
+      fieldMap,
+      imageFieldName,
+    })
+  );
+
+  if (Object.keys(minimal).length > 0) {
+    variants.push({
+      label: "minimal-required",
+      payload: minimal,
+    });
+  }
+
+  const uniqueByLabel = new Map();
+  variants.forEach((variant) => uniqueByLabel.set(variant.label, variant));
+  return [...uniqueByLabel.values()];
+}
+
+async function postContentToSquidex({
+  migrationId,
+  endpoint,
+  payload,
+  bearerToken,
+  cmsPacer,
+}) {
+  return withRetries({
+    migrationId,
+    label: "Content create",
+    request: async () => {
+      await cmsPacer();
+      return axios.post(endpoint, payload, {
+        timeout: REQUEST_POLICY.requestTimeoutMs,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+        },
+      });
+    },
+  });
+}
+
+async function createContentWithFallback({
+  migrationId,
+  endpoint,
+  payload,
+  bearerToken,
+  cmsPacer,
+  bodyFieldName,
+  locale,
+  fieldMap,
+  imageFieldName,
+}) {
+  const variants = buildContentPayloadVariants({
+    payload,
+    bodyFieldName,
+    locale,
+    fieldMap,
+    imageFieldName,
+  });
+
+  let lastError = null;
+
+  for (let i = 0; i < variants.length; i += 1) {
+    const variant = variants[i];
+
+    try {
+      const response = await postContentToSquidex({
+        migrationId,
+        endpoint,
+        payload: variant.payload,
+        bearerToken,
+        cmsPacer,
+      });
+
+      if (i > 0) {
+        log("WARN", migrationId, "Content create succeeded with fallback payload", {
+          variant: variant.label,
+        });
+      }
+
+      return {
+        response,
+        variant: variant.label,
+      };
+    } catch (error) {
+      lastError = error;
+      const parsed = extractAxiosError(error);
+
+      if (isAuthFailure(parsed)) {
+        throw error;
+      }
+
+      if (!isScriptSyntaxPayloadError(parsed)) {
+        throw error;
+      }
+
+      const hasNext = i + 1 < variants.length;
+      log("WARN", migrationId, "Content create script error", {
+        variant: variant.label,
+        status: parsed.status,
+        message: parsed.message,
+        willRetryWithFallback: hasNext,
+      });
+
+      if (!hasNext) {
+        throw error;
+      }
+    }
+  }
+
+  throw lastError || new Error("Failed to create content with fallback payloads.");
+}
+
 function normalizeStartUrl(raw) {
   if (!raw) return "";
   const trimmed = raw.trim();
@@ -351,6 +634,7 @@ async function uploadAssetUsingRemoteUrl({
   cmsPacer,
 }) {
   let lastError = null;
+  const endpointErrors = [];
 
   for (const endpoint of endpoints) {
     try {
@@ -382,11 +666,24 @@ async function uploadAssetUsingRemoteUrl({
         };
       }
     } catch (error) {
+      const parsed = extractAxiosError(error);
+      endpointErrors.push({
+        endpoint,
+        status: parsed.status,
+        message: parsed.message,
+      });
+
+      if (isAuthFailure(parsed)) {
+        error.assetEndpointErrors = endpointErrors;
+        throw error;
+      }
+
       lastError = error;
     }
   }
 
   if (lastError) {
+    lastError.assetEndpointErrors = endpointErrors;
     throw lastError;
   }
 
@@ -416,6 +713,7 @@ async function uploadAssetUsingBinary({
   const buffer = Buffer.from(imageResponse.data);
   const contentType = imageResponse.headers["content-type"] || "application/octet-stream";
   let lastError = null;
+  const endpointErrors = [];
 
   for (const endpoint of endpoints) {
     try {
@@ -451,11 +749,24 @@ async function uploadAssetUsingBinary({
         };
       }
     } catch (error) {
+      const parsed = extractAxiosError(error);
+      endpointErrors.push({
+        endpoint,
+        status: parsed.status,
+        message: parsed.message,
+      });
+
+      if (isAuthFailure(parsed)) {
+        error.assetEndpointErrors = endpointErrors;
+        throw error;
+      }
+
       lastError = error;
     }
   }
 
   if (lastError) {
+    lastError.assetEndpointErrors = endpointErrors;
     throw lastError;
   }
 
@@ -592,9 +903,14 @@ async function replaceBodyImagesWithUploadedAssets({
       uploadedCount += 1;
     } catch (error) {
       const parsed = extractAxiosError(error);
-      el.remove();
-      removedCount += 1;
-      warnings.push(`Body image upload failed (${parsed.status || "n/a"}): ${parsed.message}`);
+
+      if (isAuthFailure(parsed)) {
+        throw error;
+      }
+
+      warnings.push(
+        `Body image upload failed (${parsed.status || "n/a"}): ${parsed.message}. Original image URL was kept.`
+      );
 
       log("WARN", migrationId, `Body image upload failed for post ${progress}`, {
         imageUrl: resolvedSrc,
@@ -637,9 +953,138 @@ function extractAxiosError(error) {
   };
 }
 
+async function probeEndpointWithHead({ url, bearerToken, cmsPacer }) {
+  await cmsPacer();
+
+  const headResponse = await axios.head(url, {
+    timeout: REQUEST_POLICY.requestTimeoutMs,
+    validateStatus: () => true,
+    headers: {
+      Authorization: `Bearer ${bearerToken}`,
+    },
+  });
+
+  let optionsStatus = null;
+  let allow = null;
+
+  if (headResponse.status === 405) {
+    await cmsPacer();
+    const optionsResponse = await axios.options(url, {
+      timeout: REQUEST_POLICY.requestTimeoutMs,
+      validateStatus: () => true,
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+      },
+    });
+
+    optionsStatus = optionsResponse.status;
+    allow = optionsResponse.headers?.allow || optionsResponse.headers?.Allow || null;
+  }
+
+  return {
+    url,
+    status: headResponse.status,
+    optionsStatus,
+    allow,
+  };
+}
+
+async function runPreflightChecks({
+  migrationId,
+  endpoint,
+  cmsBaseUrl,
+  clientId,
+  bearerToken,
+  cmsPacer,
+}) {
+  const contentProbe = await probeEndpointWithHead({
+    url: endpoint,
+    bearerToken,
+    cmsPacer,
+  });
+
+  if (isAuthFailure(contentProbe)) {
+    const error = new Error(
+      "Content endpoint authentication failed in preflight (401/403). Check clientId/token and scopes."
+    );
+    error.status = contentProbe.status;
+    throw error;
+  }
+
+  const assetEndpoints = buildAssetEndpointCandidates(cmsBaseUrl, clientId);
+  const assetProbes = [];
+
+  for (const url of assetEndpoints) {
+    try {
+      const probe = await probeEndpointWithHead({
+        url,
+        bearerToken,
+        cmsPacer,
+      });
+      assetProbes.push(probe);
+    } catch (error) {
+      assetProbes.push({
+        url,
+        status: null,
+        error: error.message || "Unknown error.",
+      });
+    }
+  }
+
+  let disableAssetUploads = false;
+  let disableReason = "";
+
+  const probeStatuses = assetProbes
+    .flatMap((probe) => [probe.status, probe.optionsStatus])
+    .filter((status) => typeof status === "number");
+
+  if (probeStatuses.some((status) => AUTH_FAILURE_STATUSES.has(status))) {
+    disableAssetUploads = true;
+    disableReason = "Asset endpoint authentication failed (401/403).";
+  } else {
+    const hardDisableStatuses = probeStatuses.filter((status) =>
+      ASSET_PRECHECK_HARD_DISABLE_STATUSES.has(status)
+    );
+    const hasAnyPositiveSignal = assetProbes.some((probe) => {
+      if (typeof probe.allow === "string" && probe.allow.toUpperCase().includes("POST")) {
+        return true;
+      }
+      if ([200, 201, 202, 204].includes(probe.status) || [200, 201, 202, 204].includes(probe.optionsStatus)) {
+        return true;
+      }
+      return false;
+    });
+
+    if (
+      probeStatuses.length > 0 &&
+      !hasAnyPositiveSignal &&
+      hardDisableStatuses.length > 0 &&
+      hardDisableStatuses.length === probeStatuses.length
+    ) {
+      disableAssetUploads = true;
+      disableReason =
+        "Asset endpoints appear unavailable for uploads in preflight (404/501).";
+    }
+  }
+
+  log("INFO", migrationId, "Preflight checks completed", {
+    contentProbe,
+    assetProbes,
+    disableAssetUploads,
+    disableReason: disableReason || null,
+  });
+
+  return {
+    disableAssetUploads,
+    disableReason,
+    contentProbe,
+    assetProbes,
+  };
+}
+
 app.post("/api/migrate", async (req, res) => {
-  const migrationId = createMigrationId();
-  const { sourceUrl, clientId, bearerToken } = req.body || {};
+  const { sourceUrl, clientId, bearerToken, migrationId: requestedMigrationId } = req.body || {};
+  const migrationId = normalizeMigrationId(requestedMigrationId) || createMigrationId();
 
   const normalizedSourceUrl = normalizeStartUrl(sourceUrl);
   const normalizedClientId =
@@ -673,6 +1118,39 @@ app.post("/api/migrate", async (req, res) => {
     reportPath = getReportPath(migrationId);
     const cmsPacer = createRequestPacer(REQUEST_POLICY.cmsMinDelayMs);
     const sourceImagePacer = createRequestPacer(REQUEST_POLICY.sourceImageMinDelayMs);
+    report = {
+      migrationId,
+      status: "initializing",
+      startedAt: new Date().toISOString(),
+      sourceUrl: normalizedSourceUrl,
+      endpoint: null,
+      configuration: FIXED_CONFIG,
+      summary: {
+        discoveredPostCount: 0,
+        preparedCount: 0,
+        scrapeErrorCount: 0,
+      },
+      scrapeErrors: [],
+      posts: [],
+    };
+    persistReport(reportPath, report);
+    const endpoint = buildSquidexEndpoint(
+      FIXED_CONFIG.cmsBaseUrl,
+      normalizedClientId,
+      FIXED_CONFIG.schemaName,
+      FIXED_CONFIG.publish
+    );
+
+    log("INFO", migrationId, "Target endpoint resolved", { endpoint });
+
+    const preflight = await runPreflightChecks({
+      migrationId,
+      endpoint,
+      cmsBaseUrl: FIXED_CONFIG.cmsBaseUrl,
+      clientId: normalizedClientId,
+      bearerToken: normalizedBearerToken,
+      cmsPacer,
+    });
 
     log("INFO", migrationId, "Starting scrape batch", {
       maxPosts: FIXED_CONFIG.maxPosts,
@@ -681,6 +1159,8 @@ app.post("/api/migrate", async (req, res) => {
       schemaName: FIXED_CONFIG.schemaName,
       reportPath,
       requestPolicy: REQUEST_POLICY,
+      assetUploadsDisabledByPreflight: preflight.disableAssetUploads,
+      assetDisableReason: preflight.disableReason || null,
     });
 
     const batch = await prepareMigrationBatch({
@@ -703,44 +1183,35 @@ app.post("/api/migrate", async (req, res) => {
       });
     }
 
-    const endpoint = buildSquidexEndpoint(
-      FIXED_CONFIG.cmsBaseUrl,
-      normalizedClientId,
-      FIXED_CONFIG.schemaName,
-      FIXED_CONFIG.publish
-    );
-
-    log("INFO", migrationId, "Target endpoint resolved", { endpoint });
-
     const migrationResults = [];
     const imageFieldName = String(FIXED_CONFIG.fieldMap.image || "").trim();
     const bodyFieldName = String(FIXED_CONFIG.fieldMap.fullText || "").trim();
     const imageCache = new Map();
-    report = {
-      migrationId,
-      status: "running",
-      startedAt: new Date().toISOString(),
-      sourceUrl: normalizedSourceUrl,
-      endpoint,
-      configuration: FIXED_CONFIG,
-      summary: {
-        discoveredPostCount: batch.discoveredPostCount,
-        preparedCount: batch.preparedCount,
-        scrapeErrorCount: batch.scrapeErrorCount,
-      },
-      scrapeErrors: batch.scrapeErrors,
-      posts: batch.posts.map((post, index) => ({
-        index: index + 1,
-        sourceUrl: post.sourceUrl,
-        slug: post.preview?.slug || "",
-        title: post.preview?.title || "",
-        status: "pending",
-        attempts: 0,
-        warnings: [],
-        startedAt: null,
-        endedAt: null,
-      })),
+    let authAbort = null;
+    let assetUploadsDisabled = preflight.disableAssetUploads;
+    let assetUploadsDisableReason =
+      preflight.disableReason || "CMS asset endpoint rejected upload requests.";
+    let assetEndpointErrorCount = 0;
+    report.status = "running";
+    report.endpoint = endpoint;
+    report.configuration = FIXED_CONFIG;
+    report.summary = {
+      discoveredPostCount: batch.discoveredPostCount,
+      preparedCount: batch.preparedCount,
+      scrapeErrorCount: batch.scrapeErrorCount,
     };
+    report.scrapeErrors = batch.scrapeErrors;
+    report.posts = batch.posts.map((post, index) => ({
+      index: index + 1,
+      sourceUrl: post.sourceUrl,
+      slug: post.preview?.slug || "",
+      title: post.preview?.title || "",
+      status: "pending",
+      attempts: 0,
+      warnings: [],
+      startedAt: null,
+      endedAt: null,
+    }));
     persistReport(reportPath, report);
 
     for (let index = 0; index < batch.posts.length; index += 1) {
@@ -764,7 +1235,13 @@ app.post("/api/migrate", async (req, res) => {
         const warnings = [];
         let uploadedAssetId = null;
 
-        if (FIXED_CONFIG.uploadImages && imageFieldName && post.extracted?.imageUrl) {
+        if (assetUploadsDisabled) {
+          warnings.push({
+            type: "image-upload",
+            message: `Asset uploads are disabled for this migration run. Reason: ${assetUploadsDisableReason}`,
+            status: null,
+          });
+        } else if (FIXED_CONFIG.uploadImages && imageFieldName && post.extracted?.imageUrl) {
           try {
             log("INFO", migrationId, `Uploading featured image for post ${progress}`, {
               imageUrl: post.extracted.imageUrl,
@@ -792,8 +1269,27 @@ app.post("/api/migrate", async (req, res) => {
               uploadMode: assetUpload.mode,
               uploadEndpoint: assetUpload.endpoint,
             });
+            assetEndpointErrorCount = 0;
           } catch (assetError) {
             const parsedAssetError = extractAxiosError(assetError);
+
+            if (isAuthFailure(parsedAssetError)) {
+              throw assetError;
+            }
+
+            if (isLikelyAssetEndpointError(parsedAssetError)) {
+              assetEndpointErrorCount += 1;
+              if (assetEndpointErrorCount >= 3 && !assetUploadsDisabled) {
+                assetUploadsDisabled = true;
+                assetUploadsDisableReason = "CMS asset endpoint rejected upload requests.";
+                log("WARN", migrationId, "Disabling asset uploads for this run", {
+                  reason: assetUploadsDisableReason,
+                  status: parsedAssetError.status,
+                  endpointErrors: assetError.assetEndpointErrors || null,
+                });
+              }
+            }
+
             warnings.push({
               type: "image-upload",
               message: parsedAssetError.message,
@@ -803,11 +1299,12 @@ app.post("/api/migrate", async (req, res) => {
             log("WARN", migrationId, `Image upload failed for post ${progress}`, {
               status: parsedAssetError.status,
               message: parsedAssetError.message,
+              endpointErrors: assetError.assetEndpointErrors || null,
             });
           }
         }
 
-        if (bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
+        if (!assetUploadsDisabled && bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
           const originalBodyHtml = payload[bodyFieldName][FIXED_CONFIG.locale];
           const bodyImageResult = await replaceBodyImagesWithUploadedAssets({
             migrationId,
@@ -830,22 +1327,35 @@ app.post("/api/migrate", async (req, res) => {
             removedCount: bodyImageResult.removedCount,
             reusedCount: bodyImageResult.reusedCount,
           });
+        } else if (assetUploadsDisabled && bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
+          warnings.push({
+            type: "body-image-upload",
+            message: `Body image uploads were skipped. Reason: ${assetUploadsDisableReason}`,
+            status: null,
+          });
         }
 
-        const response = await withRetries({
+        const contentCreate = await createContentWithFallback({
           migrationId,
-          label: "Content create",
-          request: async () => {
-            await cmsPacer();
-            return axios.post(endpoint, payload, {
-              timeout: REQUEST_POLICY.requestTimeoutMs,
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${normalizedBearerToken}`,
-              },
-            });
-          },
+          endpoint,
+          payload,
+          bearerToken: normalizedBearerToken,
+          cmsPacer,
+          bodyFieldName,
+          locale: FIXED_CONFIG.locale,
+          fieldMap: FIXED_CONFIG.fieldMap,
+          imageFieldName,
         });
+        const response = contentCreate.response;
+        const payloadVariant = contentCreate.variant || "original";
+
+        if (payloadVariant !== "original") {
+          warnings.push({
+            type: "content-fallback",
+            message: `Content was created using fallback payload variant: ${payloadVariant}`,
+            status: response.status,
+          });
+        }
 
         migrationResults.push({
           sourceUrl: post.sourceUrl,
@@ -853,6 +1363,7 @@ app.post("/api/migrate", async (req, res) => {
           status: response.status,
           cmsContentId: response.data?.id || null,
           uploadedAssetId,
+          payloadVariant,
           warnings,
         });
         reportEntry.status = "success";
@@ -861,6 +1372,7 @@ app.post("/api/migrate", async (req, res) => {
           status: response.status,
           cmsContentId: response.data?.id || null,
           uploadedAssetId,
+          payloadVariant,
           warningCount: warnings.length,
         };
         reportEntry.warnings = warnings;
@@ -869,6 +1381,7 @@ app.post("/api/migrate", async (req, res) => {
         log("INFO", migrationId, `Post migrated ${progress}`, {
           status: response.status,
           cmsContentId: response.data?.id || null,
+          payloadVariant,
           warnings: warnings.length,
         });
       } catch (error) {
@@ -920,7 +1433,32 @@ app.post("/api/migrate", async (req, res) => {
           sourceUrl: post.sourceUrl,
           status: parsedError.status,
           message: parsedError.message,
+          details: parsedError.details || null,
         });
+
+        if (isAuthFailure(parsedError)) {
+          authAbort = {
+            status: parsedError.status || 401,
+            message:
+              "Authentication to Squidex failed (401/403). Verify clientId/token scopes or token expiration and retry.",
+            postIndex: index + 1,
+            postTotal: batch.posts.length,
+            sourceUrl: post.sourceUrl,
+            details: parsedError.details || null,
+          };
+
+          report.summary.abortReason = authAbort.message;
+          report.summary.abortAtPost = `${authAbort.postIndex}/${authAbort.postTotal}`;
+          persistReport(reportPath, report);
+
+          log("ERROR", migrationId, "Aborting migration due authentication failure", {
+            status: authAbort.status,
+            atPost: report.summary.abortAtPost,
+            sourceUrl: authAbort.sourceUrl,
+          });
+
+          break;
+        }
       }
     }
 
@@ -928,20 +1466,32 @@ app.post("/api/migrate", async (req, res) => {
     const skippedCount = migrationResults.filter((x) => x.skipped).length;
     const migrationErrorCount = migrationResults.filter((x) => !x.ok).length;
 
-    report.status = migrationErrorCount > 0 ? "completed-with-errors" : "completed";
+    report.status = authAbort
+      ? "aborted-auth"
+      : migrationErrorCount > 0
+        ? "completed-with-errors"
+        : "completed";
     report.endedAt = new Date().toISOString();
     report.summary.migratedCount = migratedCount;
     report.summary.skippedCount = skippedCount;
     report.summary.migrationErrorCount = migrationErrorCount;
+    report.summary.assetUploadsDisabled = assetUploadsDisabled;
+    report.summary.assetUploadsDisableReason = assetUploadsDisabled
+      ? assetUploadsDisableReason
+      : null;
     persistReport(reportPath, report);
 
-    log("INFO", migrationId, "Migration finished", {
+    log(authAbort ? "ERROR" : "INFO", migrationId, authAbort ? "Migration aborted" : "Migration finished", {
       discoveredPostCount: batch.discoveredPostCount,
       preparedCount: batch.preparedCount,
       migratedCount,
       skippedCount,
       migrationErrorCount,
       scrapeErrorCount: batch.scrapeErrorCount,
+      aborted: Boolean(authAbort),
+      abortReason: authAbort?.message || null,
+      assetUploadsDisabled,
+      assetUploadsDisableReason: assetUploadsDisabled ? assetUploadsDisableReason : null,
       reportPath,
     });
 
@@ -956,6 +1506,12 @@ app.post("/api/migrate", async (req, res) => {
       migratedCount,
       skippedCount,
       migrationErrorCount,
+      aborted: Boolean(authAbort),
+      error: authAbort?.message || null,
+      abortStatus: authAbort?.status || null,
+      abortAtPost: authAbort ? `${authAbort.postIndex}/${authAbort.postTotal}` : null,
+      assetUploadsDisabled,
+      assetUploadsDisableReason: assetUploadsDisabled ? assetUploadsDisableReason : null,
       reportPath,
     });
   } catch (error) {
@@ -966,14 +1522,18 @@ app.post("/api/migrate", async (req, res) => {
       persistReport(reportPath, report);
     }
 
+    const status = AUTH_FAILURE_STATUSES.has(error.status || 0) ? error.status : 500;
+
     log("ERROR", migrationId, "Unhandled migration error", {
+      status,
       message: error.message || "Unexpected error",
       stack: error.stack || null,
     });
 
-    return res.status(500).json({
+    return res.status(status).json({
       error: error.message || "Unexpected error.",
       migrationId,
+      reportPath: reportPath || null,
     });
   }
 });
@@ -989,7 +1549,23 @@ app.get("/api/migrations/:migrationId", (req, res) => {
 
   const reportPath = getReportPath(migrationId);
   if (!fs.existsSync(reportPath)) {
-    return res.status(404).json({ error: "Migration report not found.", migrationId });
+    return res.json({
+      migrationId,
+      status: "initializing",
+      summary: {
+        discoveredPostCount: 0,
+        preparedCount: 0,
+        scrapeErrorCount: 0,
+        pending: 0,
+        processing: 0,
+        success: 0,
+        failed: 0,
+        skipped: 0,
+        completed: 0,
+        remaining: 0,
+      },
+      posts: [],
+    });
   }
 
   try {

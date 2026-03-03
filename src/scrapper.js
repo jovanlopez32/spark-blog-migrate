@@ -5,8 +5,10 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
 const DEFAULT_MAX_POSTS = 10;
 const DEFAULT_MAX_PAGES = 25;
 const SCRAPER_MAX_ATTEMPTS = 6;
+const SCRAPER_POST_MAX_ATTEMPTS = 3;
 const SCRAPER_BASE_BACKOFF_MS = 1200;
 const SCRAPER_MAX_BACKOFF_MS = 30000;
+const SCRAPER_POST_MAX_BACKOFF_MS = 8000;
 const SCRAPER_MIN_DELAY_MS = 250;
 
 const MONTHS = {
@@ -90,18 +92,32 @@ function isRetriableScraperError(error) {
   return /timeout|network error|socket hang up/i.test(String(error?.message || ""));
 }
 
-function getScraperBackoffMs(error, attempt) {
+function getScraperBackoffMs(error, attempt, { maxBackoffMs = SCRAPER_MAX_BACKOFF_MS } = {}) {
   const retryAfterMs = parseRetryAfterMs(error?.response?.headers?.["retry-after"]);
   if (retryAfterMs > 0) {
-    return Math.min(SCRAPER_MAX_BACKOFF_MS, retryAfterMs);
+    return Math.min(maxBackoffMs, retryAfterMs);
   }
 
   const backoff = Math.min(
-    SCRAPER_MAX_BACKOFF_MS,
+    maxBackoffMs,
     SCRAPER_BASE_BACKOFF_MS * Math.pow(2, Math.max(0, attempt - 1))
   );
   const jitter = Math.floor(Math.random() * 400);
   return backoff + jitter;
+}
+
+function getScraperRequestPolicy(kind = "generic") {
+  if (kind === "post") {
+    return {
+      maxAttempts: SCRAPER_POST_MAX_ATTEMPTS,
+      maxBackoffMs: SCRAPER_POST_MAX_BACKOFF_MS,
+    };
+  }
+
+  return {
+    maxAttempts: SCRAPER_MAX_ATTEMPTS,
+    maxBackoffMs: SCRAPER_MAX_BACKOFF_MS,
+  };
 }
 
 function normalizeUrl(rawUrl, { stripQuery = false } = {}) {
@@ -405,10 +421,11 @@ function cleanBodyHtml($, bodyContainer, pageUrl) {
   return (cleaned.html() || "").trim();
 }
 
-async function fetchHtml(url) {
+async function fetchHtml(url, { kind = "generic" } = {}) {
   let lastError = null;
+  const policy = getScraperRequestPolicy(kind);
 
-  for (let attempt = 1; attempt <= SCRAPER_MAX_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt <= policy.maxAttempts; attempt += 1) {
     try {
       await waitScraperTurn();
       const response = await axios.get(url, {
@@ -422,18 +439,28 @@ async function fetchHtml(url) {
       return response.data;
     } catch (error) {
       lastError = error;
-      if (!isRetriableScraperError(error) || attempt >= SCRAPER_MAX_ATTEMPTS) {
+      if (!isRetriableScraperError(error) || attempt >= policy.maxAttempts) {
         break;
       }
 
-      const waitMs = getScraperBackoffMs(error, attempt);
+      const waitMs = getScraperBackoffMs(error, attempt, {
+        maxBackoffMs: policy.maxBackoffMs,
+      });
       const status = error?.response?.status || "n/a";
       const message = error?.response?.statusText || error?.message || "Unknown error";
       console.log(
-        `[scraper] Request retry for ${url} in ${waitMs}ms (attempt ${attempt}/${SCRAPER_MAX_ATTEMPTS}, status ${status}, message: ${message})`
+        `[scraper] Request retry for ${url} in ${waitMs}ms (attempt ${attempt}/${policy.maxAttempts}, status ${status}, message: ${message})`
       );
       await sleep(waitMs);
     }
+  }
+
+  if (lastError) {
+    const status = lastError?.response?.status || "n/a";
+    const message = lastError?.response?.statusText || lastError?.message || "Unknown error";
+    console.log(
+      `[scraper] Giving up ${url} after ${policy.maxAttempts} attempts (status ${status}, message: ${message})`
+    );
   }
 
   throw lastError || new Error("Failed to fetch HTML.");
@@ -570,7 +597,7 @@ async function collectBlogPostUrls({
     let html;
 
     try {
-      html = await fetchHtml(normalizedPage);
+      html = await fetchHtml(normalizedPage, { kind: "listing" });
     } catch (error) {
       console.log(`[scraper] Failed to load listing page: ${normalizedPage}`);
       continue;
@@ -601,7 +628,7 @@ async function extractPostData(postUrl) {
     throw new Error("Invalid post URL.");
   }
 
-  const html = await fetchHtml(normalizedInputUrl);
+  const html = await fetchHtml(normalizedInputUrl, { kind: "post" });
   const $ = cheerio.load(html);
 
   const canonical = getFirstAttr($, ["link[rel='canonical']"], "href");

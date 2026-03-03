@@ -4,6 +4,10 @@ const summaryEl = document.getElementById("summary");
 const resultsEl = document.getElementById("results");
 const migrateBtn = document.getElementById("migrate-btn");
 const fillExampleBtn = document.getElementById("fill-example-btn");
+const progressWrapEl = document.getElementById("progress-wrap");
+const progressBarEl = document.getElementById("progress-bar");
+const progressTextEl = document.getElementById("progress-text");
+const progressMetaEl = document.getElementById("progress-meta");
 
 function setStatus(message, kind = "info") {
   const classes = {
@@ -23,6 +27,114 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;")
     .replace(/\"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function createClientMigrationId() {
+  return `mig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function showProgress() {
+  progressWrapEl.classList.remove("hidden");
+}
+
+function hideProgress() {
+  progressWrapEl.classList.add("hidden");
+}
+
+function setProgress(percent, label, meta = "") {
+  const safePercent = Math.max(0, Math.min(100, Number(percent) || 0));
+  progressBarEl.style.width = `${safePercent}%`;
+  progressTextEl.textContent = `${Math.round(safePercent)}%`;
+  progressMetaEl.textContent = label ? `${label}${meta ? ` ${meta}` : ""}` : meta || "";
+}
+
+function extractLiveProgress(report) {
+  const summary = report?.summary || {};
+  const prepared = Number(summary.preparedCount || report?.posts?.length || 0);
+  const completed = Number(summary.completed || 0);
+  const processing = Number(summary.processing || 0);
+  const success = Number(summary.success || 0);
+  const failed = Number(summary.failed || 0);
+  const skipped = Number(summary.skipped || 0);
+
+  let percent = 5;
+  if (prepared > 0) {
+    percent = Math.round((completed / prepared) * 100);
+  }
+
+  const status = report?.status || "running";
+  if (status === "completed" || status === "completed-with-errors" || status === "aborted-auth" || status === "aborted") {
+    percent = 100;
+  }
+
+  return {
+    percent,
+    prepared,
+    completed,
+    processing,
+    success,
+    failed,
+    skipped,
+    status,
+  };
+}
+
+function startProgressPolling(migrationId) {
+  let timer = null;
+  let stopped = false;
+
+  const poll = async () => {
+    if (stopped) {
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/migrations/${encodeURIComponent(migrationId)}`);
+      if (response.status === 404) {
+        setProgress(2, "Preparing migration batch...");
+        return;
+      }
+
+      if (!response.ok) {
+        return;
+      }
+
+      const report = await response.json();
+      const progress = extractLiveProgress(report);
+      const counter =
+        progress.prepared > 0
+          ? `(${progress.completed}/${progress.prepared} processed)`
+          : "(collecting posts...)";
+
+      if (progress.status === "aborted-auth" || progress.status === "aborted") {
+        setProgress(100, "Migration aborted", counter);
+        return;
+      }
+
+      if (progress.status === "completed" || progress.status === "completed-with-errors") {
+        setProgress(100, "Migration finished", counter);
+        return;
+      }
+
+      setProgress(
+        Math.max(2, Math.min(99, progress.percent)),
+        progress.processing > 0 ? `Migrating posts (${progress.processing} in progress)` : "Migrating posts",
+        counter
+      );
+    } catch {
+      // keep last visible progress state
+    }
+  };
+
+  timer = setInterval(poll, 2000);
+  poll();
+
+  return () => {
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+    }
+  };
 }
 
 function renderSummary(data) {
@@ -89,15 +201,19 @@ form.addEventListener("submit", async (event) => {
   }
 
   migrateBtn.disabled = true;
+  const migrationId = createClientMigrationId();
   setStatus("Starting migration. This may take a few minutes...", "info");
   summaryEl.innerHTML = "";
   resultsEl.innerHTML = "";
+  showProgress();
+  setProgress(1, "Sending migration request...");
+  const stopPolling = startProgressPolling(migrationId);
 
   try {
     const response = await fetch("/api/migrate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sourceUrl, clientId, bearerToken }),
+      body: JSON.stringify({ sourceUrl, clientId, bearerToken, migrationId }),
     });
 
     const data = await response.json();
@@ -105,23 +221,33 @@ form.addEventListener("submit", async (event) => {
       throw new Error(data.error || "Unknown error.");
     }
 
-    if ((data.migrationErrorCount || 0) > 0) {
+    if (data.aborted) {
+      setStatus(
+        `Migration aborted at ${data.abortAtPost || "unknown position"}: ${data.error || "Authentication failure."}`,
+        "error"
+      );
+      setProgress(100, "Migration aborted", data.abortAtPost ? `(${data.abortAtPost})` : "");
+    } else if ((data.migrationErrorCount || 0) > 0) {
       setStatus(
         `Migration finished with errors. Migrated: ${data.migratedCount || 0}, Skipped: ${data.skippedCount || 0}, Failed: ${data.migrationErrorCount || 0}.`,
         "warn"
       );
+      setProgress(100, "Migration finished with errors");
     } else {
       setStatus(
         `Migration completed successfully. Migrated: ${data.migratedCount || 0}, Skipped: ${data.skippedCount || 0}.`,
         "success"
       );
+      setProgress(100, "Migration completed");
     }
 
     renderSummary(data);
     renderCompactResult(data);
   } catch (error) {
     setStatus(error.message || "Unexpected error.", "error");
+    setProgress(100, "Migration failed");
   } finally {
+    stopPolling();
     migrateBtn.disabled = false;
   }
 });
