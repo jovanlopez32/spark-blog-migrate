@@ -4,7 +4,7 @@ const FormData = require("form-data");
 const cheerio = require("cheerio");
 const fs = require("fs");
 const path = require("path");
-const { prepareMigrationBatch } = require("./scrapper");
+const { prepareMigrationBatch, prepareBatchFromUrls } = require("./scrapper");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -1082,6 +1082,329 @@ async function runPreflightChecks({
   };
 }
 
+async function runMigrationLoop({
+  migrationId,
+  batch,
+  endpoint,
+  normalizedClientId,
+  normalizedBearerToken,
+  preflight,
+  report,
+  reportPath,
+  cmsPacer,
+  sourceImagePacer,
+}) {
+  const migrationResults = [];
+  const imageFieldName = String(FIXED_CONFIG.fieldMap.image || "").trim();
+  const bodyFieldName = String(FIXED_CONFIG.fieldMap.fullText || "").trim();
+  const imageCache = new Map();
+  let authAbort = null;
+  let assetUploadsDisabled = preflight.disableAssetUploads;
+  let assetUploadsDisableReason =
+    preflight.disableReason || "CMS asset endpoint rejected upload requests.";
+  let assetEndpointErrorCount = 0;
+
+  report.status = "running";
+  report.endpoint = endpoint;
+  report.configuration = FIXED_CONFIG;
+  report.summary = {
+    ...report.summary,
+    discoveredPostCount: batch.discoveredPostCount,
+    preparedCount: batch.preparedCount,
+    scrapeErrorCount: batch.scrapeErrorCount,
+  };
+  report.scrapeErrors = batch.scrapeErrors;
+  report.posts = batch.posts.map((post, index) => ({
+    index: index + 1,
+    sourceUrl: post.sourceUrl,
+    slug: post.preview?.slug || "",
+    title: post.preview?.title || "",
+    status: "pending",
+    attempts: 0,
+    warnings: [],
+    startedAt: null,
+    endedAt: null,
+  }));
+  persistReport(reportPath, report);
+
+  for (let index = 0; index < batch.posts.length; index += 1) {
+    const post = batch.posts[index];
+    const progress = `${index + 1}/${batch.posts.length}`;
+    const reportEntry = report.posts[index];
+
+    reportEntry.status = "processing";
+    reportEntry.attempts += 1;
+    reportEntry.startedAt = new Date().toISOString();
+    persistReport(reportPath, report);
+
+    try {
+      log("INFO", migrationId, `Processing post ${progress}`, {
+        sourceUrl: post.sourceUrl,
+        slug: post.preview?.slug,
+        title: post.preview?.title,
+      });
+
+      const payload = JSON.parse(JSON.stringify(post.payload || {}));
+      const warnings = [];
+      let uploadedAssetId = null;
+
+      if (assetUploadsDisabled) {
+        warnings.push({
+          type: "image-upload",
+          message: `Asset uploads are disabled for this migration run. Reason: ${assetUploadsDisableReason}`,
+          status: null,
+        });
+      } else if (FIXED_CONFIG.uploadImages && imageFieldName && post.extracted?.imageUrl) {
+        try {
+          log("INFO", migrationId, `Uploading featured image for post ${progress}`, {
+            imageUrl: post.extracted.imageUrl,
+          });
+
+          const assetUpload = await uploadAssetFromImageUrl({
+            migrationId,
+            cmsBaseUrl: FIXED_CONFIG.cmsBaseUrl,
+            clientId: normalizedClientId,
+            imageUrl: post.extracted.imageUrl,
+            assetName: getFileNameFromImageUrl(
+              post.extracted.imageUrl,
+              post.preview?.slug || "featured-image"
+            ),
+            bearerToken: normalizedBearerToken,
+            cmsPacer,
+            sourceImagePacer,
+          });
+
+          uploadedAssetId = assetUpload.id;
+          payload[imageFieldName] = { [FIXED_CONFIG.locale]: [uploadedAssetId] };
+
+          log("INFO", migrationId, `Image uploaded for post ${progress}`, {
+            uploadedAssetId,
+            uploadMode: assetUpload.mode,
+            uploadEndpoint: assetUpload.endpoint,
+          });
+          assetEndpointErrorCount = 0;
+        } catch (assetError) {
+          const parsedAssetError = extractAxiosError(assetError);
+
+          if (isAuthFailure(parsedAssetError)) {
+            throw assetError;
+          }
+
+          if (isLikelyAssetEndpointError(parsedAssetError)) {
+            assetEndpointErrorCount += 1;
+            if (assetEndpointErrorCount >= 3 && !assetUploadsDisabled) {
+              assetUploadsDisabled = true;
+              assetUploadsDisableReason = "CMS asset endpoint rejected upload requests.";
+              log("WARN", migrationId, "Disabling asset uploads for this run", {
+                reason: assetUploadsDisableReason,
+                status: parsedAssetError.status,
+                endpointErrors: assetError.assetEndpointErrors || null,
+              });
+            }
+          }
+
+          warnings.push({
+            type: "image-upload",
+            message: parsedAssetError.message,
+            status: parsedAssetError.status,
+          });
+
+          log("WARN", migrationId, `Image upload failed for post ${progress}`, {
+            status: parsedAssetError.status,
+            message: parsedAssetError.message,
+            endpointErrors: assetError.assetEndpointErrors || null,
+          });
+        }
+      }
+
+      if (!assetUploadsDisabled && bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
+        const originalBodyHtml = payload[bodyFieldName][FIXED_CONFIG.locale];
+        const bodyImageResult = await replaceBodyImagesWithUploadedAssets({
+          migrationId,
+          progress,
+          htmlValue: originalBodyHtml,
+          postSourceUrl: post.sourceUrl,
+          cmsBaseUrl: FIXED_CONFIG.cmsBaseUrl,
+          clientId: normalizedClientId,
+          bearerToken: normalizedBearerToken,
+          imageCache,
+          cmsPacer,
+          sourceImagePacer,
+        });
+
+        payload[bodyFieldName][FIXED_CONFIG.locale] = bodyImageResult.html;
+        warnings.push(...bodyImageResult.warnings);
+
+        log("INFO", migrationId, `Body image processing completed for post ${progress}`, {
+          uploadedCount: bodyImageResult.uploadedCount,
+          removedCount: bodyImageResult.removedCount,
+          reusedCount: bodyImageResult.reusedCount,
+        });
+      } else if (assetUploadsDisabled && bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
+        warnings.push({
+          type: "body-image-upload",
+          message: `Body image uploads were skipped. Reason: ${assetUploadsDisableReason}`,
+          status: null,
+        });
+      }
+
+      const contentCreate = await createContentWithFallback({
+        migrationId,
+        endpoint,
+        payload,
+        bearerToken: normalizedBearerToken,
+        cmsPacer,
+        bodyFieldName,
+        locale: FIXED_CONFIG.locale,
+        fieldMap: FIXED_CONFIG.fieldMap,
+        imageFieldName,
+      });
+      const response = contentCreate.response;
+      const payloadVariant = contentCreate.variant || "original";
+
+      if (payloadVariant !== "original") {
+        warnings.push({
+          type: "content-fallback",
+          message: `Content was created using fallback payload variant: ${payloadVariant}`,
+          status: response.status,
+        });
+      }
+
+      migrationResults.push({
+        sourceUrl: post.sourceUrl,
+        ok: true,
+        status: response.status,
+        cmsContentId: response.data?.id || null,
+        uploadedAssetId,
+        payloadVariant,
+        warnings,
+      });
+      reportEntry.status = "success";
+      reportEntry.endedAt = new Date().toISOString();
+      reportEntry.result = {
+        status: response.status,
+        cmsContentId: response.data?.id || null,
+        uploadedAssetId,
+        payloadVariant,
+        warningCount: warnings.length,
+      };
+      reportEntry.warnings = warnings;
+      persistReport(reportPath, report);
+
+      log("INFO", migrationId, `Post migrated ${progress}`, {
+        status: response.status,
+        cmsContentId: response.data?.id || null,
+        payloadVariant,
+        warnings: warnings.length,
+      });
+    } catch (error) {
+      const parsedError = extractAxiosError(error);
+      const isDuplicate = isDuplicateSlugError(parsedError);
+
+      if (isDuplicate) {
+        migrationResults.push({
+          sourceUrl: post.sourceUrl,
+          ok: true,
+          skipped: true,
+          status: parsedError.status,
+          message: parsedError.message,
+        });
+
+        reportEntry.status = "skipped";
+        reportEntry.endedAt = new Date().toISOString();
+        reportEntry.result = {
+          status: parsedError.status,
+          message: parsedError.message,
+          reason: "slug-already-exists",
+        };
+        persistReport(reportPath, report);
+
+        log("WARN", migrationId, `Post skipped because slug already exists ${progress}`, {
+          sourceUrl: post.sourceUrl,
+          status: parsedError.status,
+          message: parsedError.message,
+        });
+
+        continue;
+      }
+
+      migrationResults.push({
+        sourceUrl: post.sourceUrl,
+        ok: false,
+        status: parsedError.status,
+        message: parsedError.message,
+      });
+      reportEntry.status = "failed";
+      reportEntry.endedAt = new Date().toISOString();
+      reportEntry.result = {
+        status: parsedError.status,
+        message: parsedError.message,
+      };
+      persistReport(reportPath, report);
+
+      log("ERROR", migrationId, `Post migration failed ${progress}`, {
+        sourceUrl: post.sourceUrl,
+        status: parsedError.status,
+        message: parsedError.message,
+        details: parsedError.details || null,
+      });
+
+      if (isAuthFailure(parsedError)) {
+        authAbort = {
+          status: parsedError.status || 401,
+          message:
+            "Authentication to Squidex failed (401/403). Verify clientId/token scopes or token expiration and retry.",
+          postIndex: index + 1,
+          postTotal: batch.posts.length,
+          sourceUrl: post.sourceUrl,
+          details: parsedError.details || null,
+        };
+
+        report.summary.abortReason = authAbort.message;
+        report.summary.abortAtPost = `${authAbort.postIndex}/${authAbort.postTotal}`;
+        persistReport(reportPath, report);
+
+        log("ERROR", migrationId, "Aborting migration due authentication failure", {
+          status: authAbort.status,
+          atPost: report.summary.abortAtPost,
+          sourceUrl: authAbort.sourceUrl,
+        });
+
+        break;
+      }
+    }
+  }
+
+  const migratedCount = migrationResults.filter((x) => x.ok && !x.skipped).length;
+  const skippedCount = migrationResults.filter((x) => x.skipped).length;
+  const migrationErrorCount = migrationResults.filter((x) => !x.ok).length;
+
+  report.status = authAbort
+    ? "aborted-auth"
+    : migrationErrorCount > 0
+      ? "completed-with-errors"
+      : "completed";
+  report.endedAt = new Date().toISOString();
+  report.summary.migratedCount = migratedCount;
+  report.summary.skippedCount = skippedCount;
+  report.summary.migrationErrorCount = migrationErrorCount;
+  report.summary.assetUploadsDisabled = assetUploadsDisabled;
+  report.summary.assetUploadsDisableReason = assetUploadsDisabled
+    ? assetUploadsDisableReason
+    : null;
+  persistReport(reportPath, report);
+
+  return {
+    migrationResults,
+    migratedCount,
+    skippedCount,
+    migrationErrorCount,
+    authAbort,
+    assetUploadsDisabled,
+    assetUploadsDisableReason,
+  };
+}
+
 app.post("/api/migrate", async (req, res) => {
   const { sourceUrl, clientId, bearerToken, migrationId: requestedMigrationId } = req.body || {};
   const migrationId = normalizeMigrationId(requestedMigrationId) || createMigrationId();
@@ -1183,303 +1506,20 @@ app.post("/api/migrate", async (req, res) => {
       });
     }
 
-    const migrationResults = [];
-    const imageFieldName = String(FIXED_CONFIG.fieldMap.image || "").trim();
-    const bodyFieldName = String(FIXED_CONFIG.fieldMap.fullText || "").trim();
-    const imageCache = new Map();
-    let authAbort = null;
-    let assetUploadsDisabled = preflight.disableAssetUploads;
-    let assetUploadsDisableReason =
-      preflight.disableReason || "CMS asset endpoint rejected upload requests.";
-    let assetEndpointErrorCount = 0;
-    report.status = "running";
-    report.endpoint = endpoint;
-    report.configuration = FIXED_CONFIG;
-    report.summary = {
-      discoveredPostCount: batch.discoveredPostCount,
-      preparedCount: batch.preparedCount,
-      scrapeErrorCount: batch.scrapeErrorCount,
-    };
-    report.scrapeErrors = batch.scrapeErrors;
-    report.posts = batch.posts.map((post, index) => ({
-      index: index + 1,
-      sourceUrl: post.sourceUrl,
-      slug: post.preview?.slug || "",
-      title: post.preview?.title || "",
-      status: "pending",
-      attempts: 0,
-      warnings: [],
-      startedAt: null,
-      endedAt: null,
-    }));
-    persistReport(reportPath, report);
+    const loopResult = await runMigrationLoop({
+      migrationId,
+      batch,
+      endpoint,
+      normalizedClientId,
+      normalizedBearerToken,
+      preflight,
+      report,
+      reportPath,
+      cmsPacer,
+      sourceImagePacer,
+    });
 
-    for (let index = 0; index < batch.posts.length; index += 1) {
-      const post = batch.posts[index];
-      const progress = `${index + 1}/${batch.posts.length}`;
-      const reportEntry = report.posts[index];
-
-      reportEntry.status = "processing";
-      reportEntry.attempts += 1;
-      reportEntry.startedAt = new Date().toISOString();
-      persistReport(reportPath, report);
-
-      try {
-        log("INFO", migrationId, `Processing post ${progress}`, {
-          sourceUrl: post.sourceUrl,
-          slug: post.preview?.slug,
-          title: post.preview?.title,
-        });
-
-        const payload = JSON.parse(JSON.stringify(post.payload || {}));
-        const warnings = [];
-        let uploadedAssetId = null;
-
-        if (assetUploadsDisabled) {
-          warnings.push({
-            type: "image-upload",
-            message: `Asset uploads are disabled for this migration run. Reason: ${assetUploadsDisableReason}`,
-            status: null,
-          });
-        } else if (FIXED_CONFIG.uploadImages && imageFieldName && post.extracted?.imageUrl) {
-          try {
-            log("INFO", migrationId, `Uploading featured image for post ${progress}`, {
-              imageUrl: post.extracted.imageUrl,
-            });
-
-            const assetUpload = await uploadAssetFromImageUrl({
-              migrationId,
-              cmsBaseUrl: FIXED_CONFIG.cmsBaseUrl,
-              clientId: normalizedClientId,
-              imageUrl: post.extracted.imageUrl,
-              assetName: getFileNameFromImageUrl(
-                post.extracted.imageUrl,
-                post.preview?.slug || "featured-image"
-              ),
-              bearerToken: normalizedBearerToken,
-              cmsPacer,
-              sourceImagePacer,
-            });
-
-            uploadedAssetId = assetUpload.id;
-            payload[imageFieldName] = { [FIXED_CONFIG.locale]: [uploadedAssetId] };
-
-            log("INFO", migrationId, `Image uploaded for post ${progress}`, {
-              uploadedAssetId,
-              uploadMode: assetUpload.mode,
-              uploadEndpoint: assetUpload.endpoint,
-            });
-            assetEndpointErrorCount = 0;
-          } catch (assetError) {
-            const parsedAssetError = extractAxiosError(assetError);
-
-            if (isAuthFailure(parsedAssetError)) {
-              throw assetError;
-            }
-
-            if (isLikelyAssetEndpointError(parsedAssetError)) {
-              assetEndpointErrorCount += 1;
-              if (assetEndpointErrorCount >= 3 && !assetUploadsDisabled) {
-                assetUploadsDisabled = true;
-                assetUploadsDisableReason = "CMS asset endpoint rejected upload requests.";
-                log("WARN", migrationId, "Disabling asset uploads for this run", {
-                  reason: assetUploadsDisableReason,
-                  status: parsedAssetError.status,
-                  endpointErrors: assetError.assetEndpointErrors || null,
-                });
-              }
-            }
-
-            warnings.push({
-              type: "image-upload",
-              message: parsedAssetError.message,
-              status: parsedAssetError.status,
-            });
-
-            log("WARN", migrationId, `Image upload failed for post ${progress}`, {
-              status: parsedAssetError.status,
-              message: parsedAssetError.message,
-              endpointErrors: assetError.assetEndpointErrors || null,
-            });
-          }
-        }
-
-        if (!assetUploadsDisabled && bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
-          const originalBodyHtml = payload[bodyFieldName][FIXED_CONFIG.locale];
-          const bodyImageResult = await replaceBodyImagesWithUploadedAssets({
-            migrationId,
-            progress,
-            htmlValue: originalBodyHtml,
-            postSourceUrl: post.sourceUrl,
-            cmsBaseUrl: FIXED_CONFIG.cmsBaseUrl,
-            clientId: normalizedClientId,
-            bearerToken: normalizedBearerToken,
-            imageCache,
-            cmsPacer,
-            sourceImagePacer,
-          });
-
-          payload[bodyFieldName][FIXED_CONFIG.locale] = bodyImageResult.html;
-          warnings.push(...bodyImageResult.warnings);
-
-          log("INFO", migrationId, `Body image processing completed for post ${progress}`, {
-            uploadedCount: bodyImageResult.uploadedCount,
-            removedCount: bodyImageResult.removedCount,
-            reusedCount: bodyImageResult.reusedCount,
-          });
-        } else if (assetUploadsDisabled && bodyFieldName && payload[bodyFieldName]?.[FIXED_CONFIG.locale]) {
-          warnings.push({
-            type: "body-image-upload",
-            message: `Body image uploads were skipped. Reason: ${assetUploadsDisableReason}`,
-            status: null,
-          });
-        }
-
-        const contentCreate = await createContentWithFallback({
-          migrationId,
-          endpoint,
-          payload,
-          bearerToken: normalizedBearerToken,
-          cmsPacer,
-          bodyFieldName,
-          locale: FIXED_CONFIG.locale,
-          fieldMap: FIXED_CONFIG.fieldMap,
-          imageFieldName,
-        });
-        const response = contentCreate.response;
-        const payloadVariant = contentCreate.variant || "original";
-
-        if (payloadVariant !== "original") {
-          warnings.push({
-            type: "content-fallback",
-            message: `Content was created using fallback payload variant: ${payloadVariant}`,
-            status: response.status,
-          });
-        }
-
-        migrationResults.push({
-          sourceUrl: post.sourceUrl,
-          ok: true,
-          status: response.status,
-          cmsContentId: response.data?.id || null,
-          uploadedAssetId,
-          payloadVariant,
-          warnings,
-        });
-        reportEntry.status = "success";
-        reportEntry.endedAt = new Date().toISOString();
-        reportEntry.result = {
-          status: response.status,
-          cmsContentId: response.data?.id || null,
-          uploadedAssetId,
-          payloadVariant,
-          warningCount: warnings.length,
-        };
-        reportEntry.warnings = warnings;
-        persistReport(reportPath, report);
-
-        log("INFO", migrationId, `Post migrated ${progress}`, {
-          status: response.status,
-          cmsContentId: response.data?.id || null,
-          payloadVariant,
-          warnings: warnings.length,
-        });
-      } catch (error) {
-        const parsedError = extractAxiosError(error);
-        const isDuplicate = isDuplicateSlugError(parsedError);
-
-        if (isDuplicate) {
-          migrationResults.push({
-            sourceUrl: post.sourceUrl,
-            ok: true,
-            skipped: true,
-            status: parsedError.status,
-            message: parsedError.message,
-          });
-
-          reportEntry.status = "skipped";
-          reportEntry.endedAt = new Date().toISOString();
-          reportEntry.result = {
-            status: parsedError.status,
-            message: parsedError.message,
-            reason: "slug-already-exists",
-          };
-          persistReport(reportPath, report);
-
-          log("WARN", migrationId, `Post skipped because slug already exists ${progress}`, {
-            sourceUrl: post.sourceUrl,
-            status: parsedError.status,
-            message: parsedError.message,
-          });
-
-          continue;
-        }
-
-        migrationResults.push({
-          sourceUrl: post.sourceUrl,
-          ok: false,
-          status: parsedError.status,
-          message: parsedError.message,
-        });
-        reportEntry.status = "failed";
-        reportEntry.endedAt = new Date().toISOString();
-        reportEntry.result = {
-          status: parsedError.status,
-          message: parsedError.message,
-        };
-        persistReport(reportPath, report);
-
-        log("ERROR", migrationId, `Post migration failed ${progress}`, {
-          sourceUrl: post.sourceUrl,
-          status: parsedError.status,
-          message: parsedError.message,
-          details: parsedError.details || null,
-        });
-
-        if (isAuthFailure(parsedError)) {
-          authAbort = {
-            status: parsedError.status || 401,
-            message:
-              "Authentication to Squidex failed (401/403). Verify clientId/token scopes or token expiration and retry.",
-            postIndex: index + 1,
-            postTotal: batch.posts.length,
-            sourceUrl: post.sourceUrl,
-            details: parsedError.details || null,
-          };
-
-          report.summary.abortReason = authAbort.message;
-          report.summary.abortAtPost = `${authAbort.postIndex}/${authAbort.postTotal}`;
-          persistReport(reportPath, report);
-
-          log("ERROR", migrationId, "Aborting migration due authentication failure", {
-            status: authAbort.status,
-            atPost: report.summary.abortAtPost,
-            sourceUrl: authAbort.sourceUrl,
-          });
-
-          break;
-        }
-      }
-    }
-
-    const migratedCount = migrationResults.filter((x) => x.ok && !x.skipped).length;
-    const skippedCount = migrationResults.filter((x) => x.skipped).length;
-    const migrationErrorCount = migrationResults.filter((x) => !x.ok).length;
-
-    report.status = authAbort
-      ? "aborted-auth"
-      : migrationErrorCount > 0
-        ? "completed-with-errors"
-        : "completed";
-    report.endedAt = new Date().toISOString();
-    report.summary.migratedCount = migratedCount;
-    report.summary.skippedCount = skippedCount;
-    report.summary.migrationErrorCount = migrationErrorCount;
-    report.summary.assetUploadsDisabled = assetUploadsDisabled;
-    report.summary.assetUploadsDisableReason = assetUploadsDisabled
-      ? assetUploadsDisableReason
-      : null;
-    persistReport(reportPath, report);
+    const { migratedCount, skippedCount, migrationErrorCount, authAbort, assetUploadsDisabled, assetUploadsDisableReason } = loopResult;
 
     log(authAbort ? "ERROR" : "INFO", migrationId, authAbort ? "Migration aborted" : "Migration finished", {
       discoveredPostCount: batch.discoveredPostCount,
@@ -1533,6 +1573,192 @@ app.post("/api/migrate", async (req, res) => {
     return res.status(status).json({
       error: error.message || "Unexpected error.",
       migrationId,
+      reportPath: reportPath || null,
+    });
+  }
+});
+
+app.post("/api/migrate/resume", async (req, res) => {
+  const { migrationId: originalMigrationId, clientId, bearerToken } = req.body || {};
+
+  const normalizedOriginalId = normalizeMigrationId(originalMigrationId);
+  if (!normalizedOriginalId) {
+    return res.status(400).json({ error: "A valid previous migrationId is required." });
+  }
+
+  const normalizedClientId =
+    typeof clientId === "string" || typeof clientId === "number"
+      ? String(clientId).trim()
+      : "";
+  const normalizedBearerToken = normalizeBearerToken(bearerToken);
+
+  if (!normalizedClientId || !normalizedBearerToken) {
+    return res.status(400).json({ error: "Both clientId and bearerToken are required." });
+  }
+
+  const originalReportPath = getReportPath(normalizedOriginalId);
+  if (!fs.existsSync(originalReportPath)) {
+    return res.status(404).json({ error: `No report found for migrationId: ${normalizedOriginalId}` });
+  }
+
+  let originalReport;
+  try {
+    originalReport = JSON.parse(fs.readFileSync(originalReportPath, "utf8"));
+  } catch (error) {
+    return res.status(500).json({ error: "Unable to read original migration report." });
+  }
+
+  const incompletePosts = (originalReport.posts || []).filter(
+    (p) => p.status === "pending" || p.status === "failed" || p.status === "processing"
+  );
+
+  if (incompletePosts.length === 0) {
+    return res.status(400).json({
+      error: "No pending, failed, or processing posts found in the original migration. Nothing to resume.",
+      originalMigrationId: normalizedOriginalId,
+    });
+  }
+
+  const incompleteUrls = incompletePosts
+    .map((p) => p.sourceUrl)
+    .filter(Boolean);
+
+  if (incompleteUrls.length === 0) {
+    return res.status(400).json({ error: "Incomplete posts have no source URLs to re-scrape." });
+  }
+
+  const migrationId = `resume-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  let reportPath = "";
+  let report = null;
+
+  log("INFO", migrationId, "Resume migration request received", {
+    originalMigrationId: normalizedOriginalId,
+    incompletePostCount: incompleteUrls.length,
+    clientId: normalizedClientId,
+  });
+
+  try {
+    ensureReportsDirectory();
+    reportPath = getReportPath(migrationId);
+    const cmsPacer = createRequestPacer(REQUEST_POLICY.cmsMinDelayMs);
+    const sourceImagePacer = createRequestPacer(REQUEST_POLICY.sourceImageMinDelayMs);
+
+    report = {
+      migrationId,
+      resumedFrom: normalizedOriginalId,
+      status: "initializing",
+      startedAt: new Date().toISOString(),
+      sourceUrl: originalReport.sourceUrl || "",
+      endpoint: null,
+      configuration: FIXED_CONFIG,
+      summary: {
+        discoveredPostCount: 0,
+        preparedCount: 0,
+        scrapeErrorCount: 0,
+      },
+      scrapeErrors: [],
+      posts: [],
+    };
+    persistReport(reportPath, report);
+
+    const endpoint = buildSquidexEndpoint(
+      FIXED_CONFIG.cmsBaseUrl,
+      normalizedClientId,
+      FIXED_CONFIG.schemaName,
+      FIXED_CONFIG.publish
+    );
+
+    log("INFO", migrationId, "Target endpoint resolved", { endpoint });
+
+    const preflight = await runPreflightChecks({
+      migrationId,
+      endpoint,
+      cmsBaseUrl: FIXED_CONFIG.cmsBaseUrl,
+      clientId: normalizedClientId,
+      bearerToken: normalizedBearerToken,
+      cmsPacer,
+    });
+
+    log("INFO", migrationId, "Re-scraping incomplete posts", {
+      urlCount: incompleteUrls.length,
+    });
+
+    const batch = await prepareBatchFromUrls(incompleteUrls, {
+      locale: FIXED_CONFIG.locale,
+      fieldMap: FIXED_CONFIG.fieldMap,
+    });
+
+    log("INFO", migrationId, "Re-scrape completed", {
+      discoveredPostCount: batch.discoveredPostCount,
+      preparedCount: batch.preparedCount,
+      scrapeErrorCount: batch.scrapeErrorCount,
+    });
+
+    const loopResult = await runMigrationLoop({
+      migrationId,
+      batch,
+      endpoint,
+      normalizedClientId,
+      normalizedBearerToken,
+      preflight,
+      report,
+      reportPath,
+      cmsPacer,
+      sourceImagePacer,
+    });
+
+    const { migratedCount, skippedCount, migrationErrorCount, authAbort, assetUploadsDisabled, assetUploadsDisableReason } = loopResult;
+
+    log(authAbort ? "ERROR" : "INFO", migrationId, authAbort ? "Resume migration aborted" : "Resume migration finished", {
+      originalMigrationId: normalizedOriginalId,
+      preparedCount: batch.preparedCount,
+      migratedCount,
+      skippedCount,
+      migrationErrorCount,
+      aborted: Boolean(authAbort),
+      reportPath,
+    });
+
+    return res.json({
+      migrationId,
+      resumedFrom: normalizedOriginalId,
+      endpoint,
+      configuration: FIXED_CONFIG,
+      discoveredPostCount: batch.discoveredPostCount,
+      preparedCount: batch.preparedCount,
+      scrapeErrorCount: batch.scrapeErrorCount,
+      scrapeErrors: batch.scrapeErrors,
+      migratedCount,
+      skippedCount,
+      migrationErrorCount,
+      aborted: Boolean(authAbort),
+      error: authAbort?.message || null,
+      abortStatus: authAbort?.status || null,
+      abortAtPost: authAbort ? `${authAbort.postIndex}/${authAbort.postTotal}` : null,
+      assetUploadsDisabled,
+      assetUploadsDisableReason: assetUploadsDisabled ? assetUploadsDisableReason : null,
+      reportPath,
+    });
+  } catch (error) {
+    if (reportPath && report) {
+      report.status = "aborted";
+      report.endedAt = new Date().toISOString();
+      report.summary.abortReason = error.message || "Unexpected error.";
+      persistReport(reportPath, report);
+    }
+
+    const status = AUTH_FAILURE_STATUSES.has(error.status || 0) ? error.status : 500;
+
+    log("ERROR", migrationId, "Unhandled resume migration error", {
+      status,
+      message: error.message || "Unexpected error",
+      stack: error.stack || null,
+    });
+
+    return res.status(status).json({
+      error: error.message || "Unexpected error.",
+      migrationId,
+      resumedFrom: normalizedOriginalId,
       reportPath: reportPath || null,
     });
   }

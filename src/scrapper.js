@@ -867,8 +867,41 @@ async function prepareMigrationBatch({
   };
 }
 
+async function prepareBatchFromUrls(urls, { locale = "iv", fieldMap = {} } = {}) {
+  const posts = [];
+  const scrapeErrors = [];
+
+  for (const postUrl of urls) {
+    try {
+      const extracted = await extractPostData(postUrl);
+      const payload = buildSquidexPayload(extracted, { locale, fieldMap });
+      posts.push({
+        sourceUrl: postUrl,
+        extracted,
+        preview: createPreview(extracted),
+        payload,
+      });
+    } catch (error) {
+      scrapeErrors.push({
+        sourceUrl: postUrl,
+        error: error.message || "Failed to extract post.",
+      });
+    }
+  }
+
+  return {
+    sourceUrl: urls.length > 0 ? new URL(urls[0]).origin : "",
+    discoveredPostCount: urls.length,
+    preparedCount: posts.length,
+    scrapeErrorCount: scrapeErrors.length,
+    scrapeErrors,
+    posts,
+  };
+}
+
 module.exports = {
   prepareMigrationBatch,
+  prepareBatchFromUrls,
   collectBlogPostUrls,
   extractPostData,
   buildSquidexPayload,

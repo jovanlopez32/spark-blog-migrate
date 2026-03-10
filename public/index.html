@@ -65,6 +65,34 @@
       </div>
     </form>
 
+    <section id="resume-section" class="hidden mt-6 max-w-5xl bg-white border border-amber-300 rounded-xl shadow-sm">
+      <div class="p-4 pb-2">
+        <p class="font-semibold text-neutral-700">Resume Incomplete Migration</p>
+        <p class="text-sm text-neutral-600 mt-1">Some posts failed or were not processed. You can resume with a new token to retry only those posts.</p>
+      </div>
+      <form id="resume-form" class="grid gap-4 p-4 pt-2">
+        <div class="grid gap-2">
+          <label for="resumeMigrationId">Migration ID</label>
+          <input type="text" id="resumeMigrationId" name="resumeMigrationId" placeholder="mig-xxxxx-xxxxx" required />
+        </div>
+        <div class="grid md:grid-cols-2 gap-4">
+          <div class="grid gap-2">
+            <label for="resumeClientId">Client ID</label>
+            <input type="text" id="resumeClientId" name="resumeClientId" placeholder="9019185" required />
+          </div>
+          <div class="grid gap-2">
+            <label for="resumeBearerToken">Bearer Token</label>
+            <input type="password" id="resumeBearerToken" name="resumeBearerToken" placeholder="eyJhbGciOi..." required />
+          </div>
+        </div>
+        <div>
+          <button class="bg-amber-600 text-white px-4 py-2 rounded-md cursor-pointer hover:bg-amber-500 transition duration-300 disabled:opacity-50 disabled:cursor-not-allowed" type="submit" id="resume-btn">
+            Resume Migration
+          </button>
+        </div>
+      </form>
+    </section>
+
     <section id="status" class="my-6 font-semibold"></section>
     <section id="progress-wrap" class="my-4 hidden">
       <div class="bg-white border border-neutral-200 rounded-lg p-4">

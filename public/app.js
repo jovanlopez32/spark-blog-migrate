@@ -188,6 +188,106 @@ fillExampleBtn.addEventListener("click", () => {
   document.getElementById("clientId").value = "9019185";
 });
 
+const resumeForm = document.getElementById("resume-form");
+const resumeBtn = document.getElementById("resume-btn");
+const resumeSectionEl = document.getElementById("resume-section");
+
+function showResumeSection(migrationId, clientId) {
+  document.getElementById("resumeMigrationId").value = migrationId || "";
+  document.getElementById("resumeClientId").value = clientId || "";
+  document.getElementById("resumeBearerToken").value = "";
+  resumeSectionEl.classList.remove("hidden");
+}
+
+function hideResumeSection() {
+  resumeSectionEl.classList.add("hidden");
+}
+
+async function handleMigrationResponse(data, response) {
+  if (!response.ok) {
+    throw new Error(data.error || "Unknown error.");
+  }
+
+  const effectiveMigrationId = data.migrationId || "";
+  const effectiveClientId = data.configuration?.clientId || document.getElementById("clientId").value.trim() || document.getElementById("resumeClientId").value.trim();
+
+  if (data.aborted) {
+    setStatus(
+      `Migration aborted at ${data.abortAtPost || "unknown position"}: ${data.error || "Authentication failure."}`,
+      "error"
+    );
+    setProgress(100, "Migration aborted", data.abortAtPost ? `(${data.abortAtPost})` : "");
+    showResumeSection(effectiveMigrationId, effectiveClientId);
+  } else if ((data.migrationErrorCount || 0) > 0) {
+    setStatus(
+      `Migration finished with errors. Migrated: ${data.migratedCount || 0}, Skipped: ${data.skippedCount || 0}, Failed: ${data.migrationErrorCount || 0}.`,
+      "warn"
+    );
+    setProgress(100, "Migration finished with errors");
+    showResumeSection(effectiveMigrationId, effectiveClientId);
+  } else {
+    setStatus(
+      `Migration completed successfully. Migrated: ${data.migratedCount || 0}, Skipped: ${data.skippedCount || 0}.`,
+      "success"
+    );
+    setProgress(100, "Migration completed");
+    hideResumeSection();
+  }
+
+  renderSummary(data);
+  renderCompactResult(data);
+}
+
+resumeForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+
+  const migrationId = document.getElementById("resumeMigrationId").value.trim();
+  const clientId = document.getElementById("resumeClientId").value.trim();
+  const bearerToken = document.getElementById("resumeBearerToken").value.trim();
+
+  if (!migrationId || !clientId || !bearerToken) {
+    setStatus("Please provide migration ID, clientId, and bearer token.", "error");
+    return;
+  }
+
+  resumeBtn.disabled = true;
+  migrateBtn.disabled = true;
+  hideResumeSection();
+  const newMigrationId = `resume-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  setStatus("Resuming migration. Re-scraping incomplete posts...", "info");
+  summaryEl.innerHTML = "";
+  resultsEl.innerHTML = "";
+  showProgress();
+  setProgress(1, "Sending resume request...");
+  const stopPolling = startProgressPolling(newMigrationId);
+
+  try {
+    const response = await fetch("/api/migrate/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ migrationId, clientId, bearerToken }),
+    });
+
+    const data = await response.json();
+
+    if (data.migrationId) {
+      stopPolling();
+      const stopFinalPolling = startProgressPolling(data.migrationId);
+      await handleMigrationResponse(data, response);
+      stopFinalPolling();
+    } else {
+      await handleMigrationResponse(data, response);
+    }
+  } catch (error) {
+    setStatus(error.message || "Unexpected error.", "error");
+    setProgress(100, "Resume failed");
+  } finally {
+    stopPolling();
+    resumeBtn.disabled = false;
+    migrateBtn.disabled = false;
+  }
+});
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
 
@@ -201,6 +301,7 @@ form.addEventListener("submit", async (event) => {
   }
 
   migrateBtn.disabled = true;
+  hideResumeSection();
   const migrationId = createClientMigrationId();
   setStatus("Starting migration. This may take a few minutes...", "info");
   summaryEl.innerHTML = "";
@@ -217,32 +318,7 @@ form.addEventListener("submit", async (event) => {
     });
 
     const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data.error || "Unknown error.");
-    }
-
-    if (data.aborted) {
-      setStatus(
-        `Migration aborted at ${data.abortAtPost || "unknown position"}: ${data.error || "Authentication failure."}`,
-        "error"
-      );
-      setProgress(100, "Migration aborted", data.abortAtPost ? `(${data.abortAtPost})` : "");
-    } else if ((data.migrationErrorCount || 0) > 0) {
-      setStatus(
-        `Migration finished with errors. Migrated: ${data.migratedCount || 0}, Skipped: ${data.skippedCount || 0}, Failed: ${data.migrationErrorCount || 0}.`,
-        "warn"
-      );
-      setProgress(100, "Migration finished with errors");
-    } else {
-      setStatus(
-        `Migration completed successfully. Migrated: ${data.migratedCount || 0}, Skipped: ${data.skippedCount || 0}.`,
-        "success"
-      );
-      setProgress(100, "Migration completed");
-    }
-
-    renderSummary(data);
-    renderCompactResult(data);
+    await handleMigrationResponse(data, response);
   } catch (error) {
     setStatus(error.message || "Unexpected error.", "error");
     setProgress(100, "Migration failed");
