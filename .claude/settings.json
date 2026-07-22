@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node --check src/server.js)",
+      "Bash(node --check public/app.js)",
+      "Bash(grep -E \"^form-data$\")",
+      "Bash(taskkill //F //IM node.exe)",
+      "Bash(rm -f migration-runs/mig-test-401.json)",
+      "Bash(kill 402)",
+      "Bash(node -e ' *)",
+      "Bash(curl -s http://localhost:3000/api/migrations)"
+    ]
+  }
+}

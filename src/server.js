@@ -20,6 +20,10 @@ const REQUEST_POLICY = {
   requestTimeoutMs: 45000,
 };
 const AUTH_FAILURE_STATUSES = new Set([401, 403]);
+// A single 401/403 is usually a transient gateway/rate-limit/WAF block, not a dead
+// token (especially after other posts already succeeded with the same token). Only
+// abort the whole run when several auth failures happen back-to-back.
+const MAX_CONSECUTIVE_AUTH_FAILURES = 4;
 const ASSET_METHOD_STATUSES = new Set([404, 405, 501]);
 const ASSET_PRECHECK_HARD_DISABLE_STATUSES = new Set([404, 501]);
 
@@ -70,6 +74,25 @@ function normalizeMigrationId(raw) {
   }
 
   return value;
+}
+
+function extractClientIdFromEndpoint(endpoint) {
+  if (typeof endpoint !== "string" || !endpoint) {
+    return "";
+  }
+
+  try {
+    const url = new URL(endpoint);
+    const parts = url.pathname.split("/").filter(Boolean);
+    const contentIndex = parts.findIndex((part) => part.toLowerCase() === "content");
+    if (contentIndex >= 0 && parts[contentIndex + 1]) {
+      return decodeURIComponent(parts[contentIndex + 1]);
+    }
+  } catch {
+    // ignore malformed endpoints
+  }
+
+  return "";
 }
 
 function log(level, migrationId, message, meta = null) {
@@ -258,7 +281,10 @@ function isDuplicateSlugError(parsedError) {
       text.includes("alreadyexist") ||
       text.includes("must be unique") ||
       text.includes("has already been taken") ||
-      text.includes("is unique"))
+      text.includes("is unique") ||
+      // Squidex phrasing for a unique-field (slug) collision.
+      text.includes("same value exists") ||
+      text.includes("with the same value"))
   );
 }
 
@@ -699,17 +725,26 @@ async function uploadAssetUsingBinary({
   cmsPacer,
   sourceImagePacer,
 }) {
-  const imageResponse = await withRetries({
-    migrationId,
-    label: "Source image download",
-    request: async () => {
-      await sourceImagePacer();
-      return axios.get(imageUrl, {
-        timeout: REQUEST_POLICY.requestTimeoutMs,
-        responseType: "arraybuffer",
-      });
-    },
-  });
+  let imageResponse;
+  try {
+    imageResponse = await withRetries({
+      migrationId,
+      label: "Source image download",
+      request: async () => {
+        await sourceImagePacer();
+        return axios.get(imageUrl, {
+          timeout: REQUEST_POLICY.requestTimeoutMs,
+          responseType: "arraybuffer",
+        });
+      },
+    });
+  } catch (error) {
+    // A 401/403 here comes from the SOURCE site (hotlink protection, deleted
+    // images, bot blocking), not from Squidex — tag it so callers never treat
+    // it as a CMS auth failure and abort the whole migration over it.
+    error.isSourceImageError = true;
+    throw error;
+  }
   const buffer = Buffer.from(imageResponse.data);
   const contentType = imageResponse.headers["content-type"] || "application/octet-stream";
   let lastError = null;
@@ -904,7 +939,7 @@ async function replaceBodyImagesWithUploadedAssets({
     } catch (error) {
       const parsed = extractAxiosError(error);
 
-      if (isAuthFailure(parsed)) {
+      if (isAuthFailure(parsed) && !error.isSourceImageError) {
         throw error;
       }
 
@@ -1083,24 +1118,77 @@ async function runPreflightChecks({
 }
 
 app.post("/api/migrate", async (req, res) => {
-  const { sourceUrl, clientId, bearerToken, migrationId: requestedMigrationId } = req.body || {};
+  const {
+    sourceUrl,
+    targetSiteUrl,
+    clientId,
+    bearerToken,
+    migrationId: requestedMigrationId,
+    resume,
+  } = req.body || {};
+  const isResume = Boolean(resume);
   const migrationId = normalizeMigrationId(requestedMigrationId) || createMigrationId();
 
-  const normalizedSourceUrl = normalizeStartUrl(sourceUrl);
+  // On resume, pull sourceUrl/clientId from the saved report so the user only needs
+  // to re-enter a fresh token (the previous one usually expired mid-run).
+  let priorReport = null;
+  let effectiveSourceUrl = sourceUrl;
+  let effectiveTargetSiteUrl = targetSiteUrl;
+  let effectiveClientId = clientId;
+
+  if (isResume) {
+    if (!normalizeMigrationId(requestedMigrationId)) {
+      return res.status(400).json({ error: "A valid migrationId is required to resume." });
+    }
+
+    const priorReportPath = getReportPath(migrationId);
+    if (!fs.existsSync(priorReportPath)) {
+      return res.status(404).json({ error: "No saved migration was found for this ID to resume." });
+    }
+
+    try {
+      priorReport = JSON.parse(fs.readFileSync(priorReportPath, "utf8"));
+    } catch {
+      return res.status(500).json({ error: "Unable to read the saved migration report to resume." });
+    }
+
+    if (!effectiveSourceUrl) {
+      effectiveSourceUrl = priorReport.sourceUrl;
+    }
+    if (!effectiveTargetSiteUrl) {
+      effectiveTargetSiteUrl = priorReport.targetSiteUrl || "";
+    }
+    if (effectiveClientId === undefined || effectiveClientId === null || effectiveClientId === "") {
+      effectiveClientId =
+        priorReport.clientId || extractClientIdFromEndpoint(priorReport.endpoint);
+    }
+  }
+
+  const normalizedSourceUrl = normalizeStartUrl(effectiveSourceUrl);
+  const normalizedTargetSiteUrl = normalizeStartUrl(effectiveTargetSiteUrl);
   const normalizedClientId =
-    typeof clientId === "string" || typeof clientId === "number"
-      ? String(clientId).trim()
+    typeof effectiveClientId === "string" || typeof effectiveClientId === "number"
+      ? String(effectiveClientId).trim()
       : "";
   const normalizedBearerToken = normalizeBearerToken(bearerToken);
 
-  log("INFO", migrationId, "Migration request received", {
+  log("INFO", migrationId, isResume ? "Migration resume requested" : "Migration request received", {
     sourceUrl: normalizedSourceUrl,
+    targetSiteUrl: normalizedTargetSiteUrl || null,
     clientId: normalizedClientId,
+    resume: isResume,
   });
 
   if (!normalizedSourceUrl) {
     log("WARN", migrationId, "Validation failed: sourceUrl is missing.");
     return res.status(400).json({ error: "Live blog URL is required." });
+  }
+
+  // Required on new runs; old saved runs may not have it, so resume tolerates its
+  // absence (links are then kept pointing at the live site).
+  if (!normalizedTargetSiteUrl && !isResume) {
+    log("WARN", migrationId, "Validation failed: targetSiteUrl is missing.");
+    return res.status(400).json({ error: "New site URL (the one with /sitemap) is required." });
   }
 
   if (!normalizedClientId || !normalizedBearerToken) {
@@ -1123,6 +1211,8 @@ app.post("/api/migrate", async (req, res) => {
       status: "initializing",
       startedAt: new Date().toISOString(),
       sourceUrl: normalizedSourceUrl,
+      targetSiteUrl: normalizedTargetSiteUrl,
+      clientId: normalizedClientId,
       endpoint: null,
       configuration: FIXED_CONFIG,
       summary: {
@@ -1133,12 +1223,32 @@ app.post("/api/migrate", async (req, res) => {
       scrapeErrors: [],
       posts: [],
     };
+
+    // On resume, keep the prior progress in the file until the fresh scrape
+    // rebuilds the post list. This prevents losing completed posts if the new
+    // token is also invalid (preflight/scrape fails before we rebuild posts).
+    if (isResume && priorReport) {
+      report.startedAt = priorReport.startedAt || report.startedAt;
+      report.endpoint = priorReport.endpoint || null;
+      report.summary = { ...(priorReport.summary || {}) };
+      report.scrapeErrors = Array.isArray(priorReport.scrapeErrors) ? priorReport.scrapeErrors : [];
+      report.posts = Array.isArray(priorReport.posts) ? priorReport.posts : [];
+    }
+
     persistReport(reportPath, report);
     const endpoint = buildSquidexEndpoint(
       FIXED_CONFIG.cmsBaseUrl,
       normalizedClientId,
       FIXED_CONFIG.schemaName,
       FIXED_CONFIG.publish
+    );
+    // Same endpoint but without auto-publish, used as a fallback when the CMS forbids
+    // publishing (workflow/permission/publish rate-limit) but still allows creating drafts.
+    const endpointNoPublish = buildSquidexEndpoint(
+      FIXED_CONFIG.cmsBaseUrl,
+      normalizedClientId,
+      FIXED_CONFIG.schemaName,
+      false
     );
 
     log("INFO", migrationId, "Target endpoint resolved", { endpoint });
@@ -1165,6 +1275,7 @@ app.post("/api/migrate", async (req, res) => {
 
     const batch = await prepareMigrationBatch({
       sourceUrl: normalizedSourceUrl,
+      targetSiteUrl: normalizedTargetSiteUrl,
       maxPosts: FIXED_CONFIG.maxPosts,
       maxPages: FIXED_CONFIG.maxPages,
       locale: FIXED_CONFIG.locale,
@@ -1175,6 +1286,8 @@ app.post("/api/migrate", async (req, res) => {
       discoveredPostCount: batch.discoveredPostCount,
       preparedCount: batch.preparedCount,
       scrapeErrorCount: batch.scrapeErrorCount,
+      linkMappingMatched: batch.linkMapping?.matchedCount ?? null,
+      linkMappingUnmatched: batch.linkMapping?.unmatchedCount ?? null,
     });
 
     if (batch.scrapeErrorCount > 0) {
@@ -1188,6 +1301,7 @@ app.post("/api/migrate", async (req, res) => {
     const bodyFieldName = String(FIXED_CONFIG.fieldMap.fullText || "").trim();
     const imageCache = new Map();
     let authAbort = null;
+    let consecutiveAuthFailures = 0;
     let assetUploadsDisabled = preflight.disableAssetUploads;
     let assetUploadsDisableReason =
       preflight.disableReason || "CMS asset endpoint rejected upload requests.";
@@ -1199,8 +1313,11 @@ app.post("/api/migrate", async (req, res) => {
       discoveredPostCount: batch.discoveredPostCount,
       preparedCount: batch.preparedCount,
       scrapeErrorCount: batch.scrapeErrorCount,
+      linkMatchedCount: batch.linkMapping?.matchedCount ?? 0,
+      linkUnmatchedCount: batch.linkMapping?.unmatchedCount ?? 0,
     };
     report.scrapeErrors = batch.scrapeErrors;
+    report.linkMapping = batch.linkMapping || null;
     report.posts = batch.posts.map((post, index) => ({
       index: index + 1,
       sourceUrl: post.sourceUrl,
@@ -1212,12 +1329,99 @@ app.post("/api/migrate", async (req, res) => {
       startedAt: null,
       endedAt: null,
     }));
+
+    // Resume: carry over posts that already finished in the prior run so we only
+    // re-process the pending/failed ones. Matched by source URL.
+    if (isResume && priorReport && Array.isArray(priorReport.posts)) {
+      const priorByUrl = new Map();
+      priorReport.posts.forEach((priorPost) => {
+        if (priorPost && priorPost.sourceUrl) {
+          priorByUrl.set(priorPost.sourceUrl, priorPost);
+        }
+      });
+
+      const scrapedUrls = new Set(report.posts.map((entry) => entry.sourceUrl));
+      let carriedCount = 0;
+
+      const carryEntry = (entry, prior) => {
+        entry.status = prior.status;
+        entry.attempts = prior.attempts || 0;
+        entry.startedAt = prior.startedAt || null;
+        entry.endedAt = prior.endedAt || null;
+        entry.warnings = Array.isArray(prior.warnings) ? prior.warnings : [];
+        entry.result = prior.result || null;
+        entry.carried = true;
+        carriedCount += 1;
+
+        migrationResults.push({
+          sourceUrl: entry.sourceUrl,
+          ok: true,
+          skipped: prior.status === "skipped",
+          status: prior.result?.status || null,
+          cmsContentId: prior.result?.cmsContentId || null,
+          carried: true,
+        });
+      };
+
+      // 1) Freshly-scraped posts already finished in the prior run: carry them so
+      //    they are not re-processed.
+      report.posts.forEach((entry) => {
+        const prior = priorByUrl.get(entry.sourceUrl);
+        if (prior && (prior.status === "success" || prior.status === "skipped")) {
+          carryEntry(entry, prior);
+        }
+      });
+
+      // 2) Prior finished posts the re-scrape did NOT return (scrape flakiness / blog
+      //    changes): append them as carried so the migrated count never drops on resume.
+      //    These sit past batch.posts.length, so the processing loop never touches them.
+      priorReport.posts.forEach((prior) => {
+        if (
+          prior &&
+          prior.sourceUrl &&
+          (prior.status === "success" || prior.status === "skipped") &&
+          !scrapedUrls.has(prior.sourceUrl)
+        ) {
+          const entry = {
+            index: report.posts.length + 1,
+            sourceUrl: prior.sourceUrl,
+            slug: prior.slug || "",
+            title: prior.title || "",
+            status: "pending",
+            attempts: 0,
+            warnings: [],
+            startedAt: null,
+            endedAt: null,
+          };
+          report.posts.push(entry);
+          carryEntry(entry, prior);
+        }
+      });
+
+      // Keep the total consistent with everything we are now tracking.
+      report.summary.preparedCount = report.posts.length;
+      report.startedAt = priorReport.startedAt || report.startedAt;
+      report.resumedAt = new Date().toISOString();
+      report.summary.carriedCount = carriedCount;
+
+      log("INFO", migrationId, "Resuming migration", {
+        carriedCount,
+        toProcess: report.posts.length - carriedCount,
+        total: report.posts.length,
+      });
+    }
+
     persistReport(reportPath, report);
 
     for (let index = 0; index < batch.posts.length; index += 1) {
       const post = batch.posts[index];
       const progress = `${index + 1}/${batch.posts.length}`;
       const reportEntry = report.posts[index];
+
+      // Skip posts already completed in a previous run (resume mode).
+      if (reportEntry.carried) {
+        continue;
+      }
 
       reportEntry.status = "processing";
       reportEntry.attempts += 1;
@@ -1273,7 +1477,7 @@ app.post("/api/migrate", async (req, res) => {
           } catch (assetError) {
             const parsedAssetError = extractAxiosError(assetError);
 
-            if (isAuthFailure(parsedAssetError)) {
+            if (isAuthFailure(parsedAssetError) && !assetError.isSourceImageError) {
               throw assetError;
             }
 
@@ -1335,17 +1539,48 @@ app.post("/api/migrate", async (req, res) => {
           });
         }
 
-        const contentCreate = await createContentWithFallback({
-          migrationId,
-          endpoint,
-          payload,
-          bearerToken: normalizedBearerToken,
-          cmsPacer,
-          bodyFieldName,
-          locale: FIXED_CONFIG.locale,
-          fieldMap: FIXED_CONFIG.fieldMap,
-          imageFieldName,
-        });
+        let contentCreate;
+        let createdAsDraft = false;
+        try {
+          contentCreate = await createContentWithFallback({
+            migrationId,
+            endpoint,
+            payload,
+            bearerToken: normalizedBearerToken,
+            cmsPacer,
+            bodyFieldName,
+            locale: FIXED_CONFIG.locale,
+            fieldMap: FIXED_CONFIG.fieldMap,
+            imageFieldName,
+          });
+        } catch (publishError) {
+          const parsedPublishError = extractAxiosError(publishError);
+
+          // The token can create assets but the publish (publish=true) is rejected —
+          // usually a Squidex workflow/permission or a publish rate-limit. Fall back to
+          // creating the content as an unpublished draft so the migration still proceeds.
+          if (isAuthFailure(parsedPublishError)) {
+            log("WARN", migrationId, `Publish forbidden for post ${progress}, retrying as unpublished draft`, {
+              status: parsedPublishError.status,
+            });
+
+            contentCreate = await createContentWithFallback({
+              migrationId,
+              endpoint: endpointNoPublish,
+              payload,
+              bearerToken: normalizedBearerToken,
+              cmsPacer,
+              bodyFieldName,
+              locale: FIXED_CONFIG.locale,
+              fieldMap: FIXED_CONFIG.fieldMap,
+              imageFieldName,
+            });
+            createdAsDraft = true;
+          } else {
+            throw publishError;
+          }
+        }
+
         const response = contentCreate.response;
         const payloadVariant = contentCreate.variant || "original";
 
@@ -1357,6 +1592,18 @@ app.post("/api/migrate", async (req, res) => {
           });
         }
 
+        if (createdAsDraft) {
+          warnings.push({
+            type: "created-as-draft",
+            message:
+              "Publishing was forbidden (401/403); the content was created UNPUBLISHED (draft). Publish it in Squidex.",
+            status: response.status,
+          });
+          log("WARN", migrationId, `Post created as draft (unpublished) ${progress}`, {
+            cmsContentId: response.data?.id || null,
+          });
+        }
+
         migrationResults.push({
           sourceUrl: post.sourceUrl,
           ok: true,
@@ -1364,6 +1611,7 @@ app.post("/api/migrate", async (req, res) => {
           cmsContentId: response.data?.id || null,
           uploadedAssetId,
           payloadVariant,
+          createdAsDraft,
           warnings,
         });
         reportEntry.status = "success";
@@ -1373,9 +1621,11 @@ app.post("/api/migrate", async (req, res) => {
           cmsContentId: response.data?.id || null,
           uploadedAssetId,
           payloadVariant,
+          createdAsDraft,
           warningCount: warnings.length,
         };
         reportEntry.warnings = warnings;
+        consecutiveAuthFailures = 0;
         persistReport(reportPath, report);
 
         log("INFO", migrationId, `Post migrated ${progress}`, {
@@ -1404,6 +1654,7 @@ app.post("/api/migrate", async (req, res) => {
             message: parsedError.message,
             reason: "slug-already-exists",
           };
+          consecutiveAuthFailures = 0;
           persistReport(reportPath, report);
 
           log("WARN", migrationId, `Post skipped because slug already exists ${progress}`, {
@@ -1412,6 +1663,55 @@ app.post("/api/migrate", async (req, res) => {
             message: parsedError.message,
           });
 
+          continue;
+        }
+
+        if (isAuthFailure(parsedError)) {
+          consecutiveAuthFailures += 1;
+
+          // An isolated 401/403 is almost always transient (rate limit / gateway /
+          // WAF), not a dead token — keep the post "pending" (never counted as a real
+          // failure) and move on so the rest of the batch still migrates.
+          reportEntry.status = "pending";
+          reportEntry.attempts = Math.max(0, (reportEntry.attempts || 1) - 1);
+          reportEntry.startedAt = null;
+          reportEntry.endedAt = null;
+          reportEntry.result = null;
+
+          log("WARN", migrationId, `Auth failure (${parsedError.status}) on post ${progress}`, {
+            consecutiveAuthFailures,
+            maxConsecutive: MAX_CONSECUTIVE_AUTH_FAILURES,
+            sourceUrl: post.sourceUrl,
+          });
+
+          // Only abort when several auth failures happen back-to-back: that means the
+          // token really is invalid/expired and continuing is pointless.
+          if (consecutiveAuthFailures >= MAX_CONSECUTIVE_AUTH_FAILURES) {
+            authAbort = {
+              status: parsedError.status || 401,
+              message:
+                "Authentication to Squidex failed repeatedly (401/403). Verify clientId/token scopes or token expiration and resume with a fresh token.",
+              postIndex: index + 1,
+              postTotal: batch.posts.length,
+              sourceUrl: post.sourceUrl,
+              details: parsedError.details || null,
+            };
+
+            report.summary.abortReason = authAbort.message;
+            report.summary.abortAtPost = `${authAbort.postIndex}/${authAbort.postTotal}`;
+            persistReport(reportPath, report);
+
+            log("ERROR", migrationId, "Aborting migration due to repeated authentication failures", {
+              status: authAbort.status,
+              atPost: report.summary.abortAtPost,
+              consecutiveAuthFailures,
+              sourceUrl: authAbort.sourceUrl,
+            });
+
+            break;
+          }
+
+          persistReport(reportPath, report);
           continue;
         }
 
@@ -1426,6 +1726,7 @@ app.post("/api/migrate", async (req, res) => {
         reportEntry.result = {
           status: parsedError.status,
           message: parsedError.message,
+          details: parsedError.details || null,
         };
         persistReport(reportPath, report);
 
@@ -1435,46 +1736,26 @@ app.post("/api/migrate", async (req, res) => {
           message: parsedError.message,
           details: parsedError.details || null,
         });
-
-        if (isAuthFailure(parsedError)) {
-          authAbort = {
-            status: parsedError.status || 401,
-            message:
-              "Authentication to Squidex failed (401/403). Verify clientId/token scopes or token expiration and retry.",
-            postIndex: index + 1,
-            postTotal: batch.posts.length,
-            sourceUrl: post.sourceUrl,
-            details: parsedError.details || null,
-          };
-
-          report.summary.abortReason = authAbort.message;
-          report.summary.abortAtPost = `${authAbort.postIndex}/${authAbort.postTotal}`;
-          persistReport(reportPath, report);
-
-          log("ERROR", migrationId, "Aborting migration due authentication failure", {
-            status: authAbort.status,
-            atPost: report.summary.abortAtPost,
-            sourceUrl: authAbort.sourceUrl,
-          });
-
-          break;
-        }
       }
     }
 
     const migratedCount = migrationResults.filter((x) => x.ok && !x.skipped).length;
     const skippedCount = migrationResults.filter((x) => x.skipped).length;
     const migrationErrorCount = migrationResults.filter((x) => !x.ok).length;
+    const draftCount = migrationResults.filter((x) => x.ok && !x.skipped && x.createdAsDraft).length;
+    // Posts left "pending" by tolerated (isolated) auth failures — resumable, not done.
+    const pendingLeftCount = report.posts.filter((p) => p.status === "pending").length;
 
     report.status = authAbort
       ? "aborted-auth"
-      : migrationErrorCount > 0
+      : migrationErrorCount > 0 || pendingLeftCount > 0
         ? "completed-with-errors"
         : "completed";
     report.endedAt = new Date().toISOString();
     report.summary.migratedCount = migratedCount;
     report.summary.skippedCount = skippedCount;
     report.summary.migrationErrorCount = migrationErrorCount;
+    report.summary.draftCount = draftCount;
     report.summary.assetUploadsDisabled = assetUploadsDisabled;
     report.summary.assetUploadsDisableReason = assetUploadsDisabled
       ? assetUploadsDisableReason
@@ -1499,6 +1780,9 @@ app.post("/api/migrate", async (req, res) => {
       migrationId,
       endpoint,
       configuration: FIXED_CONFIG,
+      targetSiteUrl: normalizedTargetSiteUrl || null,
+      linkMatchedCount: batch.linkMapping?.matchedCount ?? 0,
+      linkUnmatchedCount: batch.linkMapping?.unmatchedCount ?? 0,
       discoveredPostCount: batch.discoveredPostCount,
       preparedCount: batch.preparedCount,
       scrapeErrorCount: batch.scrapeErrorCount,
@@ -1506,6 +1790,7 @@ app.post("/api/migrate", async (req, res) => {
       migratedCount,
       skippedCount,
       migrationErrorCount,
+      draftCount,
       aborted: Boolean(authAbort),
       error: authAbort?.message || null,
       abortStatus: authAbort?.status || null,
@@ -1535,6 +1820,67 @@ app.post("/api/migrate", async (req, res) => {
       migrationId,
       reportPath: reportPath || null,
     });
+  }
+});
+
+app.get("/api/migrations", (_req, res) => {
+  try {
+    ensureReportsDirectory();
+
+    const files = fs.readdirSync(REPORTS_DIR).filter((file) => file.endsWith(".json"));
+    const runs = [];
+
+    for (const file of files) {
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(REPORTS_DIR, file), "utf8"));
+        const summary = data.summary || {};
+
+        const prepared = Number(
+          summary.preparedCount || (Array.isArray(data.posts) ? data.posts.length : 0) || 0
+        );
+        const success = Number(summary.success || 0);
+        const failed = Number(summary.failed || 0);
+        const skipped = Number(summary.skipped || 0);
+        const pending = Number(summary.pending || 0);
+        const processing = Number(summary.processing || 0);
+        const completed = Number(summary.completed || success + failed + skipped);
+        const retriable = pending + failed + processing;
+        const resumable = prepared > 0 && retriable > 0 && data.status !== "completed";
+
+        runs.push({
+          migrationId: data.migrationId || file.replace(/\.json$/i, ""),
+          status: data.status || "unknown",
+          sourceUrl: data.sourceUrl || "",
+          targetSiteUrl: data.targetSiteUrl || "",
+          clientId: data.clientId || extractClientIdFromEndpoint(data.endpoint) || "",
+          startedAt: data.startedAt || null,
+          updatedAt: data.updatedAt || null,
+          endedAt: data.endedAt || null,
+          resumedAt: data.resumedAt || null,
+          summary: {
+            preparedCount: prepared,
+            success,
+            failed,
+            skipped,
+            pending,
+            processing,
+            completed,
+            remaining: Math.max(0, prepared - completed),
+          },
+          resumable,
+        });
+      } catch {
+        // Skip unreadable/partial report files.
+      }
+    }
+
+    runs.sort((a, b) =>
+      String(b.updatedAt || b.startedAt || "").localeCompare(String(a.updatedAt || a.startedAt || ""))
+    );
+
+    return res.json({ runs });
+  } catch (error) {
+    return res.status(500).json({ error: "Unable to list migrations." });
   }
 });
 
@@ -1576,6 +1922,32 @@ app.get("/api/migrations/:migrationId", (req, res) => {
       error: "Unable to read migration report.",
       migrationId,
     });
+  }
+});
+
+app.delete("/api/migrations/:migrationId", (req, res) => {
+  const migrationId = String(req.params.migrationId || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9-_]/g, "");
+
+  if (!migrationId) {
+    return res.status(400).json({ error: "migrationId is required." });
+  }
+
+  const reportPath = getReportPath(migrationId);
+  if (!fs.existsSync(reportPath)) {
+    return res.status(404).json({ error: "Migration not found.", migrationId });
+  }
+
+  try {
+    fs.unlinkSync(reportPath);
+    log("INFO", migrationId, "Migration report deleted");
+    return res.json({ deleted: true, migrationId });
+  } catch (error) {
+    log("ERROR", migrationId, "Unable to delete migration report", {
+      message: error.message || "Unknown error",
+    });
+    return res.status(500).json({ error: "Unable to delete migration report.", migrationId });
   }
 });
 

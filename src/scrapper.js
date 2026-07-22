@@ -296,6 +296,381 @@ function isLikelyBlogPostUrl(rawUrl) {
   }
 }
 
+const LINK_MATCH_STOPWORDS = new Set([
+  "the",
+  "a",
+  "an",
+  "and",
+  "or",
+  "of",
+  "for",
+  "with",
+  "your",
+  "you",
+  "to",
+  "in",
+  "on",
+  "at",
+  "check",
+  "out",
+  "our",
+  "learn",
+  "more",
+  "near",
+  "default",
+  "asp",
+  "aspx",
+  "php",
+  "html",
+  "htm",
+  "page",
+  "id",
+  "pg",
+  "www",
+  "com",
+]);
+
+function decodeXmlEntities(value) {
+  return String(value || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'");
+}
+
+function hostKey(hostname) {
+  return String(hostname || "").toLowerCase().replace(/^www\./, "");
+}
+
+function tokenizeUrlText(value) {
+  if (!value) {
+    return [];
+  }
+
+  let text = String(value);
+  try {
+    text = decodeURIComponent(text);
+  } catch {
+    // keep raw text when it has malformed escapes
+  }
+  // Split camelCase segments like "xInventoryDetail" before lowercasing.
+  text = text.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+
+  const tokens = [];
+  text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .forEach((raw) => {
+      if (!raw || raw.length < 2 || /^\d+$/.test(raw) || LINK_MATCH_STOPWORDS.has(raw)) {
+        return;
+      }
+      tokens.push(raw);
+      // Legacy custom pages use an "x" prefix ("xevents" -> "events").
+      if (raw.length >= 5 && raw.startsWith("x")) {
+        tokens.push(raw.slice(1));
+      }
+    });
+
+  return tokens;
+}
+
+function joinAdjacentTokens(tokens) {
+  const pairs = [];
+  for (let i = 0; i + 1 < tokens.length; i += 1) {
+    pairs.push(tokens[i] + tokens[i + 1]);
+  }
+  return pairs;
+}
+
+function getLiveUrlTokenGroups(url) {
+  // Old-platform URLs look like "/{seo-words}--{page-name}"; the part after the
+  // last "--" identifies the page, so its words weigh more in the match.
+  const path = url.pathname;
+  const sepIndex = path.lastIndexOf("--");
+  let primary = sepIndex >= 0 ? tokenizeUrlText(path.slice(sepIndex + 2)) : tokenizeUrlText(path);
+  let secondary = sepIndex >= 0 ? tokenizeUrlText(path.slice(0, sepIndex)) : [];
+
+  // Only query VALUES carry meaning ("?make=yamaha" -> "yamaha"); param names
+  // like "make"/"subcategory" would create false matches.
+  const query = tokenizeUrlText([...url.searchParams.values()].join(" "));
+
+  if (primary.length === 0) {
+    primary = secondary.length > 0 ? secondary : query;
+    secondary = secondary.length > 0 ? query : [];
+  } else {
+    secondary = secondary.concat(query);
+  }
+
+  const primaryPairs = joinAdjacentTokens(primary);
+  const secondaryPairs = joinAdjacentTokens(secondary);
+
+  return {
+    primary: [...new Set(primary)],
+    secondary: [...new Set(secondary)],
+    primaryPairs: [...new Set(primaryPairs)],
+    secondaryPairs: [...new Set(secondaryPairs)],
+  };
+}
+
+function scoreTokenAgainst(token, targetTokens) {
+  let best = 0;
+  for (const target of targetTokens) {
+    if (target === token) {
+      return 1;
+    }
+    if (
+      token.length >= 4 &&
+      target.length >= 4 &&
+      (target.includes(token) || token.includes(target))
+    ) {
+      best = Math.max(best, 0.6);
+    }
+  }
+  return best;
+}
+
+function buildTargetLinkIndex(targetPaths) {
+  return (targetPaths || [])
+    .map((targetPath) => ({
+      path: targetPath,
+      tokens: tokenizeUrlText(targetPath),
+    }))
+    .filter((entry) => entry.tokens.length > 0);
+}
+
+function matchLiveUrlToTarget(rawUrl, targetIndex) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { matched: false, to: null, method: "invalid-url", score: 0 };
+  }
+
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const lowerPath = path.toLowerCase();
+
+  if (lowerPath === "/") {
+    return { matched: true, to: "/", method: "home", score: 0 };
+  }
+
+  // Blog URLs migrate with us: posts keep their slug, everything else goes to /blog.
+  if (lowerPath === "/blog" || lowerPath.startsWith("/blog/")) {
+    if (isLikelyBlogPostUrl(rawUrl)) {
+      const slug = buildSlugFromUrl(rawUrl, "");
+      return {
+        matched: true,
+        to: slug ? `/blog/${slug}` : "/blog",
+        method: "blog-post",
+        score: 0,
+      };
+    }
+    return { matched: true, to: "/blog", method: "blog-index", score: 0 };
+  }
+
+  const exact = targetIndex.find((entry) => entry.path.toLowerCase() === lowerPath);
+  if (exact) {
+    return { matched: true, to: exact.path, method: "exact-path", score: 0 };
+  }
+
+  const groups = getLiveUrlTokenGroups(url);
+  const allLiveTokens = [
+    ...groups.primary,
+    ...groups.secondary,
+    ...groups.primaryPairs,
+    ...groups.secondaryPairs,
+  ];
+  let best = null;
+
+  for (const entry of targetIndex) {
+    let primaryScore = 0;
+    let secondaryScore = 0;
+
+    groups.primary.forEach((token) => {
+      primaryScore += 2 * scoreTokenAgainst(token, entry.tokens);
+    });
+    groups.primaryPairs.forEach((pair) => {
+      primaryScore += entry.tokens.includes(pair) ? 2 : 0;
+    });
+    groups.secondary.forEach((token) => {
+      secondaryScore += scoreTokenAgainst(token, entry.tokens);
+    });
+    groups.secondaryPairs.forEach((pair) => {
+      secondaryScore += entry.tokens.includes(pair) ? 1 : 0;
+    });
+
+    const score = primaryScore + secondaryScore;
+    if (score < 1) {
+      continue;
+    }
+
+    // Prefer precise targets: every target word the live URL does not mention
+    // makes the candidate less likely ("/services" over "/hours-red-wing-service").
+    const unmatchedTargetTokens = entry.tokens.filter(
+      (token) => scoreTokenAgainst(token, allLiveTokens) === 0
+    ).length;
+    const rank = score - 0.5 * unmatchedTargetTokens;
+
+    const candidate = { entry, score, primaryScore, rank };
+    if (!best) {
+      best = candidate;
+      continue;
+    }
+
+    const bestHasPrimary = best.primaryScore > 0;
+    const candidateHasPrimary = candidate.primaryScore > 0;
+
+    if (
+      (candidateHasPrimary && !bestHasPrimary) ||
+      (candidateHasPrimary === bestHasPrimary &&
+        (candidate.rank > best.rank ||
+          (candidate.rank === best.rank && entry.tokens.length < best.entry.tokens.length) ||
+          (candidate.rank === best.rank &&
+            entry.tokens.length === best.entry.tokens.length &&
+            entry.path.length < best.entry.path.length)))
+    ) {
+      best = candidate;
+    }
+  }
+
+  if (best) {
+    return { matched: true, to: best.entry.path, method: "word-match", score: best.rank };
+  }
+
+  return { matched: false, to: null, method: "no-match", score: 0 };
+}
+
+async function fetchLiveSitemapUrls(sourceUrl) {
+  let sitemapUrl;
+  try {
+    sitemapUrl = `${new URL(sourceUrl).origin}/content/sitemap.xml`;
+  } catch {
+    return [];
+  }
+
+  try {
+    const xml = await fetchHtml(sitemapUrl, {
+      kind: "post",
+      accept: "application/xml,text/xml,*/*",
+    });
+    const urls = [];
+    const locRegex = /<loc>\s*([^<]+?)\s*<\/loc>/gi;
+    let match;
+    while ((match = locRegex.exec(String(xml))) !== null) {
+      urls.push(decodeXmlEntities(match[1]));
+    }
+    return uniqueStrings(urls);
+  } catch (error) {
+    console.log(`[scraper] Failed to load live sitemap ${sitemapUrl}: ${error.message || error}`);
+    return [];
+  }
+}
+
+async function fetchTargetSitemapPaths(targetSiteUrl) {
+  let origin;
+  try {
+    origin = new URL(targetSiteUrl).origin;
+  } catch {
+    return [];
+  }
+
+  const sitemapUrl = `${origin}/sitemap`;
+
+  try {
+    const html = await fetchHtml(sitemapUrl, { kind: "post" });
+    const $ = cheerio.load(html);
+    const paths = new Set();
+    const originHost = hostKey(new URL(origin).hostname);
+
+    $("a[href]").each((_, element) => {
+      const href = compactWhitespace($(element).attr("href"));
+      if (!href || href.startsWith("#") || /^(mailto:|tel:|javascript:)/i.test(href)) {
+        return;
+      }
+
+      const resolved = resolveUrl(sitemapUrl, href);
+      if (!resolved || !isHttpUrl(resolved)) {
+        return;
+      }
+
+      let url;
+      try {
+        url = new URL(resolved);
+      } catch {
+        return;
+      }
+
+      if (hostKey(url.hostname) !== originHost) {
+        return;
+      }
+
+      const path = url.pathname.replace(/\/+$/, "") || "/";
+      if (path === "/" || path.toLowerCase() === "/sitemap") {
+        return;
+      }
+
+      paths.add(path + (url.search || ""));
+    });
+
+    return [...paths];
+  } catch (error) {
+    console.log(`[scraper] Failed to load target sitemap ${sitemapUrl}: ${error.message || error}`);
+    return [];
+  }
+}
+
+function createLinkRewriter({ liveSiteUrl, targetPaths }) {
+  let liveHost = "";
+  try {
+    liveHost = hostKey(new URL(liveSiteUrl).hostname);
+  } catch {
+    liveHost = "";
+  }
+
+  const targetIndex = buildTargetLinkIndex(targetPaths);
+  const mappings = new Map();
+
+  const isLiveSiteUrl = (absoluteUrl) => {
+    if (!liveHost) {
+      return false;
+    }
+    try {
+      return hostKey(new URL(absoluteUrl).hostname) === liveHost;
+    } catch {
+      return false;
+    }
+  };
+
+  const rewrite = (rawUrl, source = "content") => {
+    const key = normalizeUrl(rawUrl) || String(rawUrl);
+    if (mappings.has(key)) {
+      return mappings.get(key);
+    }
+
+    // Sitemaps sometimes list external (or malformed) URLs; never remap those.
+    const match = isLiveSiteUrl(rawUrl)
+      ? matchLiveUrlToTarget(rawUrl, targetIndex)
+      : { matched: false, to: null, method: "external-url", score: 0 };
+    const entry = {
+      from: key,
+      to: match.matched ? match.to : null,
+      matched: match.matched,
+      method: match.method,
+      score: Math.round((match.score || 0) * 10) / 10,
+      source,
+    };
+    mappings.set(key, entry);
+    return entry;
+  };
+
+  return {
+    isLiveSiteUrl,
+    rewrite,
+    hasTargets: targetIndex.length > 0,
+    getMappings: () => [...mappings.values()],
+  };
+}
+
 function getFirstText($, selectors) {
   for (const selector of selectors) {
     const value = compactWhitespace($(selector).first().text());
@@ -352,7 +727,7 @@ function findBodyContainer($) {
   return $(".blog-detail__content").first();
 }
 
-function cleanBodyHtml($, bodyContainer, pageUrl) {
+function cleanBodyHtml($, bodyContainer, pageUrl, linkRewriter = null) {
   if (!bodyContainer || !bodyContainer.length) {
     return "";
   }
@@ -360,46 +735,45 @@ function cleanBodyHtml($, bodyContainer, pageUrl) {
   const cleaned = bodyContainer.clone();
   cleaned.find("script, style, noscript, iframe").remove();
 
-  const inlineParentTags = new Set([
-    "p",
-    "li",
-    "span",
-    "strong",
-    "em",
-    "b",
-    "i",
-    "u",
-    "small",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "td",
-    "th",
-  ]);
-
   cleaned.find("a").each((_, element) => {
     const el = $(element);
     const text = compactWhitespace(el.text());
     const href = compactWhitespace(el.attr("href"));
-    const fallbackText = text || href || "";
-    const parentTag = String(el.parent().prop("tagName") || "").toLowerCase();
 
-    if (!fallbackText) {
-      el.remove();
+    if (!href) {
+      if (text) {
+        el.replaceWith(text);
+      } else if (!el.children().length) {
+        el.remove();
+      }
       return;
     }
 
-    if (inlineParentTags.has(parentTag)) {
-      el.replaceWith(fallbackText);
+    if (/^(mailto:|tel:)/i.test(href)) {
       return;
     }
 
-    const paragraph = $("<p></p>");
-    paragraph.text(fallbackText);
-    el.replaceWith(paragraph);
+    if (/^(javascript:|#)/i.test(href)) {
+      el.replaceWith(text || "");
+      return;
+    }
+
+    const resolved = resolveUrl(pageUrl, href);
+    if (!resolved || !isHttpUrl(resolved)) {
+      el.replaceWith(text || "");
+      return;
+    }
+
+    // Internal links get remapped to the new site (relative path). When no match
+    // is found — or no target sitemap is available — the original absolute link
+    // to the live site is kept. External links are kept untouched.
+    if (linkRewriter && linkRewriter.isLiveSiteUrl(resolved)) {
+      const mapping = linkRewriter.rewrite(resolved, "content");
+      el.attr("href", mapping.matched ? mapping.to : resolved);
+      return;
+    }
+
+    el.attr("href", resolved);
   });
 
   cleaned.find("[src]").each((_, element) => {
@@ -421,7 +795,7 @@ function cleanBodyHtml($, bodyContainer, pageUrl) {
   return (cleaned.html() || "").trim();
 }
 
-async function fetchHtml(url, { kind = "generic" } = {}) {
+async function fetchHtml(url, { kind = "generic", accept = "text/html,application/xhtml+xml" } = {}) {
   let lastError = null;
   const policy = getScraperRequestPolicy(kind);
 
@@ -433,7 +807,7 @@ async function fetchHtml(url, { kind = "generic" } = {}) {
         maxRedirects: 5,
         headers: {
           "User-Agent": "spark-blog-migrate/1.0",
-          Accept: "text/html,application/xhtml+xml",
+          Accept: accept,
         },
       });
       return response.data;
@@ -466,17 +840,19 @@ async function fetchHtml(url, { kind = "generic" } = {}) {
   throw lastError || new Error("Failed to fetch HTML.");
 }
 
-function extractPostLinks($, pageUrl) {
+function extractCardExcerpt($, element) {
+  const card = $(element).closest(".blog-article");
+  if (!card.length) {
+    return "";
+  }
+  return compactWhitespace(card.find(".blog-article__text").first().text());
+}
+
+function extractPostLinks($, pageUrl, excerptByUrl = null) {
   const links = new Set();
   const pageOrigin = new URL(pageUrl).origin;
 
-  const cardSelectors = [
-    ".blog-article__heading-link[href]",
-    ".blog-article__cta[href]",
-    ".blog-article__image-link[href]",
-  ];
-
-  cardSelectors.forEach((selector) => {
+  const collectFrom = (selector) => {
     $(selector).each((_, element) => {
       const href = compactWhitespace($(element).attr("href"));
       if (!href) {
@@ -494,31 +870,30 @@ function extractPostLinks($, pageUrl) {
         return;
       }
       links.add(normalized);
+
+      // Listing cards hold the real preview text; detail pages don't have it.
+      if (excerptByUrl && !excerptByUrl.get(normalized)) {
+        const excerpt = extractCardExcerpt($, element);
+        if (excerpt) {
+          excerptByUrl.set(normalized, excerpt);
+        }
+      }
     });
-  });
+  };
+
+  const cardSelectors = [
+    ".blog-article__heading-link[href]",
+    ".blog-article__cta[href]",
+    ".blog-article__image-link[href]",
+  ];
+
+  cardSelectors.forEach(collectFrom);
 
   if (links.size > 0) {
     return [...links];
   }
 
-  $("a[href*='/blog/'][href]").each((_, element) => {
-    const href = compactWhitespace($(element).attr("href"));
-    if (!href) {
-      return;
-    }
-    const resolved = resolveUrl(pageUrl, href);
-    if (!resolved || !isHttpUrl(resolved)) {
-      return;
-    }
-    if (new URL(resolved).origin !== pageOrigin) {
-      return;
-    }
-    const normalized = normalizeUrl(resolved, { stripQuery: true });
-    if (!normalized || !isLikelyBlogPostUrl(normalized)) {
-      return;
-    }
-    links.add(normalized);
-  });
+  collectFrom("a[href*='/blog/'][href]");
 
   return [...links];
 }
@@ -564,7 +939,7 @@ function extractNextPageLinks($, pageUrl) {
   return [...links];
 }
 
-async function collectBlogPostUrls({
+async function collectBlogPostCards({
   sourceUrl,
   maxPosts = DEFAULT_MAX_POSTS,
   maxPages = DEFAULT_MAX_PAGES,
@@ -574,8 +949,13 @@ async function collectBlogPostUrls({
     throw new Error("Invalid source URL.");
   }
 
+  const excerptByUrl = new Map();
+
   if (isLikelyBlogPostUrl(normalizedStart)) {
-    return [normalizeUrl(normalizedStart, { stripQuery: true })];
+    return {
+      postUrls: [normalizeUrl(normalizedStart, { stripQuery: true })],
+      excerptByUrl,
+    };
   }
 
   const queue = [normalizedStart];
@@ -605,7 +985,7 @@ async function collectBlogPostUrls({
 
     const $ = cheerio.load(html);
 
-    extractPostLinks($, normalizedPage).forEach((postUrl) => {
+    extractPostLinks($, normalizedPage, excerptByUrl).forEach((postUrl) => {
       if (postUrls.size < maxPosts) {
         postUrls.add(postUrl);
       }
@@ -619,10 +999,18 @@ async function collectBlogPostUrls({
     });
   }
 
-  return [...postUrls].slice(0, maxPosts);
+  return {
+    postUrls: [...postUrls].slice(0, maxPosts),
+    excerptByUrl,
+  };
 }
 
-async function extractPostData(postUrl) {
+async function collectBlogPostUrls(options) {
+  const { postUrls } = await collectBlogPostCards(options);
+  return postUrls;
+}
+
+async function extractPostData(postUrl, { listingExcerpt = "", linkRewriter = null } = {}) {
   const normalizedInputUrl = normalizeUrl(postUrl);
   if (!normalizedInputUrl) {
     throw new Error("Invalid post URL.");
@@ -693,7 +1081,7 @@ async function extractPostData(postUrl) {
   const imageUrl = resolveUrl(resolvedPostUrl, bannerFromStyle || ogImage) || "";
 
   const bodyContainer = findBodyContainer($);
-  const bodyHtml = cleanBodyHtml($, bodyContainer, resolvedPostUrl);
+  const bodyHtml = cleanBodyHtml($, bodyContainer, resolvedPostUrl, linkRewriter);
   const bodyText = compactWhitespace(bodyContainer.text());
 
   const metaDescription =
@@ -707,10 +1095,14 @@ async function extractPostData(postUrl) {
     getFirstAttr($, ["meta[name='keywords']"], "content") ||
     tags.join(", ");
 
+  // The real per-post summary lives on the listing cards; the detail page's meta
+  // description is a site-wide generic text, so it is only the last resort.
   const shortText = truncate(
-    getFirstText($, [".blog-article__text"]) ||
-      metaDescription ||
-      bodyText.slice(0, 240),
+    compactWhitespace(listingExcerpt) ||
+      getFirstText($, [".blog-article__text"]) ||
+      compactWhitespace(bodyContainer.find("p").first().text()) ||
+      bodyText.slice(0, 240) ||
+      metaDescription,
     500
   );
 
@@ -825,12 +1217,30 @@ function createPreview(postData) {
 
 async function prepareMigrationBatch({
   sourceUrl,
+  targetSiteUrl = "",
   maxPosts = DEFAULT_MAX_POSTS,
   maxPages = DEFAULT_MAX_PAGES,
   locale = "iv",
   fieldMap = {},
 }) {
-  const postUrls = await collectBlogPostUrls({
+  let linkRewriter = null;
+  let liveSitemapUrlCount = 0;
+  let targetPathCount = 0;
+
+  if (targetSiteUrl) {
+    const liveSitemapUrls = await fetchLiveSitemapUrls(normalizeUrl(sourceUrl) || sourceUrl);
+    const targetPaths = await fetchTargetSitemapPaths(normalizeUrl(targetSiteUrl) || targetSiteUrl);
+
+    liveSitemapUrlCount = liveSitemapUrls.length;
+    targetPathCount = targetPaths.length;
+    linkRewriter = createLinkRewriter({ liveSiteUrl: sourceUrl, targetPaths });
+
+    // Pre-map every live-sitemap URL so the report carries the full collection,
+    // even for pages never linked from a post body.
+    liveSitemapUrls.forEach((liveUrl) => linkRewriter.rewrite(liveUrl, "sitemap"));
+  }
+
+  const { postUrls, excerptByUrl } = await collectBlogPostCards({
     sourceUrl,
     maxPosts,
     maxPages,
@@ -841,7 +1251,10 @@ async function prepareMigrationBatch({
 
   for (const postUrl of postUrls) {
     try {
-      const extracted = await extractPostData(postUrl);
+      const extracted = await extractPostData(postUrl, {
+        listingExcerpt: excerptByUrl.get(postUrl) || "",
+        linkRewriter,
+      });
       const payload = buildSquidexPayload(extracted, { locale, fieldMap });
       posts.push({
         sourceUrl: postUrl,
@@ -857,12 +1270,27 @@ async function prepareMigrationBatch({
     }
   }
 
+  let linkMapping = null;
+  if (linkRewriter) {
+    const mappings = linkRewriter.getMappings();
+    linkMapping = {
+      targetSiteUrl,
+      liveSitemapUrlCount,
+      targetPathCount,
+      matchedCount: mappings.filter((entry) => entry.matched).length,
+      unmatchedCount: mappings.filter((entry) => !entry.matched).length,
+      mappings,
+    };
+  }
+
   return {
     sourceUrl,
+    targetSiteUrl,
     discoveredPostCount: postUrls.length,
     preparedCount: posts.length,
     scrapeErrorCount: scrapeErrors.length,
     scrapeErrors,
+    linkMapping,
     posts,
   };
 }
@@ -872,4 +1300,9 @@ module.exports = {
   collectBlogPostUrls,
   extractPostData,
   buildSquidexPayload,
+  fetchLiveSitemapUrls,
+  fetchTargetSitemapPaths,
+  createLinkRewriter,
+  matchLiveUrlToTarget,
+  buildTargetLinkIndex,
 };
