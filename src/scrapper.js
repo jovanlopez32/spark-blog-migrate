@@ -267,10 +267,19 @@ function isArchiveBlogPath(path) {
   return segments.length > 1 && segments.slice(1).every((segment) => /^\d+$/.test(segment));
 }
 
+// Room58 sites publish posts as "/news-article/{id}/{slug}" (JSON-LD uses "/news/...").
+function isRoom58PostPath(path) {
+  return /^\/(news-article|news)\/\d+\/[^/]+$/.test(path);
+}
+
 function isLikelyBlogPostUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
     const path = url.pathname.toLowerCase().replace(/\/+$/, "");
+
+    if (isRoom58PostPath(path)) {
+      return true;
+    }
 
     if (!path.startsWith("/blog/")) {
       return false;
@@ -454,8 +463,28 @@ function matchLiveUrlToTarget(rawUrl, targetIndex) {
     return { matched: true, to: "/", method: "home", score: 0 };
   }
 
+  // Soro-embedded blogs deep-link posts as "/--blogs?post={slug}".
+  if (/[-/]blogs?$/.test(lowerPath)) {
+    const soroSlug = slugify(url.searchParams.get("post") || "");
+    return {
+      matched: true,
+      to: soroSlug ? `/blog/${soroSlug}` : "/blog",
+      method: soroSlug ? "blog-post" : "blog-index",
+      score: 0,
+    };
+  }
+
+  // Room58 news listing and articles map onto the migrated blog.
+  if (lowerPath === "/latest-news") {
+    return { matched: true, to: "/blog", method: "blog-index", score: 0 };
+  }
+
   // Blog URLs migrate with us: posts keep their slug, everything else goes to /blog.
-  if (lowerPath === "/blog" || lowerPath.startsWith("/blog/")) {
+  if (
+    lowerPath === "/blog" ||
+    lowerPath.startsWith("/blog/") ||
+    isRoom58PostPath(lowerPath)
+  ) {
     if (isLikelyBlogPostUrl(rawUrl)) {
       const slug = buildSlugFromUrl(rawUrl, "");
       return {
@@ -541,29 +570,35 @@ function matchLiveUrlToTarget(rawUrl, targetIndex) {
 }
 
 async function fetchLiveSitemapUrls(sourceUrl) {
-  let sitemapUrl;
+  let origin;
   try {
-    sitemapUrl = `${new URL(sourceUrl).origin}/content/sitemap.xml`;
+    origin = new URL(sourceUrl).origin;
   } catch {
     return [];
   }
 
-  try {
-    const xml = await fetchHtml(sitemapUrl, {
-      kind: "post",
-      accept: "application/xml,text/xml,*/*",
-    });
-    const urls = [];
-    const locRegex = /<loc>\s*([^<]+?)\s*<\/loc>/gi;
-    let match;
-    while ((match = locRegex.exec(String(xml))) !== null) {
-      urls.push(decodeXmlEntities(match[1]));
+  // Old Spark sites serve /content/sitemap.xml; Room58 sites serve /sitemap.xml.
+  for (const sitemapUrl of [`${origin}/content/sitemap.xml`, `${origin}/sitemap.xml`]) {
+    try {
+      const xml = await fetchHtml(sitemapUrl, {
+        kind: "post",
+        accept: "application/xml,text/xml,*/*",
+      });
+      const urls = [];
+      const locRegex = /<loc>\s*([^<]+?)\s*<\/loc>/gi;
+      let match;
+      while ((match = locRegex.exec(String(xml))) !== null) {
+        urls.push(decodeXmlEntities(match[1]));
+      }
+      if (urls.length > 0) {
+        return uniqueStrings(urls);
+      }
+    } catch (error) {
+      console.log(`[scraper] Failed to load live sitemap ${sitemapUrl}: ${error.message || error}`);
     }
-    return uniqueStrings(urls);
-  } catch (error) {
-    console.log(`[scraper] Failed to load live sitemap ${sitemapUrl}: ${error.message || error}`);
-    return [];
   }
+
+  return [];
 }
 
 async function fetchTargetSitemapPaths(targetSiteUrl) {
@@ -691,6 +726,24 @@ function getFirstAttr($, selectors, attrName) {
   return "";
 }
 
+function getJsonLdDatePublished($) {
+  let found = "";
+  $("script[type='application/ld+json']").each((_, element) => {
+    if (found) {
+      return;
+    }
+    try {
+      const data = JSON.parse($(element).text());
+      const entries = Array.isArray(data) ? data : [data];
+      const article = entries.find((entry) => entry && entry.datePublished);
+      found = article ? compactWhitespace(article.datePublished) : "";
+    } catch {
+      // ignore malformed JSON-LD
+    }
+  });
+  return found;
+}
+
 function getMetaContents($, key) {
   const values = [];
   $(`meta[property='${key}'], meta[name='${key}']`).each((_, element) => {
@@ -702,7 +755,83 @@ function getMetaContents($, key) {
   return uniqueStrings(values);
 }
 
-function findBodyContainer($) {
+// Room58 bodies are page-builder rows full of layout wrappers and inline <style>;
+// rebuild them as plain content: text blocks keep their HTML, image blocks become <img>.
+// Rows with more than one column keep a minimal grid markup (PB-row > PB-block--* PB-span-N)
+// so the new site can style the layout; editor-only classes are dropped.
+function flattenPageBuilderBody($, container, title) {
+  const flat = $("<div></div>");
+  const titleKey = compactWhitespace(title).toLowerCase();
+
+  const renderBlock = (block) => {
+    if (block.hasClass("PB-block--text")) {
+      const content = block.find(".PB-block--text-content").first();
+      const text = compactWhitespace(content.text());
+      if (!text) {
+        return null;
+      }
+      // The first block usually repeats the post title as an <h1>.
+      if (titleKey && text.toLowerCase() === titleKey && flat.children().length === 0) {
+        return null;
+      }
+      return { type: "text", html: content.html() };
+    }
+
+    if (block.hasClass("PB-block--image")) {
+      const img = block.find("img").first();
+      const src =
+        compactWhitespace(img.attr("src")) ||
+        compactWhitespace(img.attr("data-src")) ||
+        compactWhitespace(block.find("source[srcset]").first().attr("srcset")).split(/\s+/)[0];
+      if (!src) {
+        return null;
+      }
+      const imgTag = $("<img>").attr("src", src).attr("alt", compactWhitespace(img.attr("alt")));
+      const link = compactWhitespace(block.find("a[href]").first().attr("href"));
+      return { type: "image", html: link ? $("<a></a>").attr("href", link).append(imgTag) : imgTag };
+    }
+
+    return null;
+  };
+
+  const getSpanClass = (block) => (String(block.attr("class") || "").match(/\bPB-span-\d+\b/) || [])[0];
+
+  const rows = container.find(".PB-row");
+  const groups = rows.length
+    ? rows.toArray().map((row) => $(row).find(".PB-block").toArray())
+    : container.find(".PB-block").toArray().map((block) => [block]);
+
+  for (const group of groups) {
+    const items = [];
+    for (const element of group) {
+      const block = $(element);
+      const rendered = renderBlock(block);
+      if (rendered) {
+        items.push({ ...rendered, span: getSpanClass(block) });
+      }
+    }
+
+    if (items.length > 1) {
+      const row = $('<div class="PB-row"></div>');
+      for (const item of items) {
+        const classes = [`PB-block--${item.type}`, item.span].filter(Boolean).join(" ");
+        row.append($("<div></div>").attr("class", classes).append(item.html));
+      }
+      flat.append(row);
+    } else if (items.length === 1) {
+      flat.append(items[0].html);
+    }
+  }
+
+  return flat;
+}
+
+function findBodyContainer($, { title = "" } = {}) {
+  const pageBuilder = $("article#PB-wrapper").first();
+  if (pageBuilder.length && pageBuilder.find(".PB-block").length) {
+    return flattenPageBuilderBody($, pageBuilder, title);
+  }
+
   const selectors = [
     ".blog-detail__content",
     ".blog-article__content",
@@ -842,10 +971,16 @@ async function fetchHtml(url, { kind = "generic", accept = "text/html,applicatio
 
 function extractCardExcerpt($, element) {
   const card = $(element).closest(".blog-article");
-  if (!card.length) {
-    return "";
+  if (card.length) {
+    return compactWhitespace(card.find(".blog-article__text").first().text());
   }
-  return compactWhitespace(card.find(".blog-article__text").first().text());
+
+  const room58Card = $(element).closest(".newsList-item");
+  if (room58Card.length) {
+    return compactWhitespace(room58Card.find(".newsList-item-content > p").first().text());
+  }
+
+  return "";
 }
 
 function extractPostLinks($, pageUrl, excerptByUrl = null) {
@@ -885,6 +1020,9 @@ function extractPostLinks($, pageUrl, excerptByUrl = null) {
     ".blog-article__heading-link[href]",
     ".blog-article__cta[href]",
     ".blog-article__image-link[href]",
+    ".newsList-item-content-link[href]",
+    ".newsList-item header a[href]",
+    ".newsList-item-img[href]",
   ];
 
   cardSelectors.forEach(collectFrom);
@@ -894,6 +1032,7 @@ function extractPostLinks($, pageUrl, excerptByUrl = null) {
   }
 
   collectFrom("a[href*='/blog/'][href]");
+  collectFrom("a[href*='/news-article/'][href]");
 
   return [...links];
 }
@@ -901,11 +1040,13 @@ function extractPostLinks($, pageUrl, excerptByUrl = null) {
 function extractNextPageLinks($, pageUrl) {
   const links = new Set();
   const pageOrigin = new URL(pageUrl).origin;
+  const pagePath = new URL(pageUrl).pathname.toLowerCase();
 
   const selectors = [
     ".blog-pagination__link--next[href]",
     "a[rel='next'][href]",
     ".blog-pagination__link[href]",
+    "nav.pagination a[href]",
   ];
 
   selectors.forEach((selector) => {
@@ -926,7 +1067,8 @@ function extractNextPageLinks($, pageUrl) {
       if (resolvedUrl.origin !== pageOrigin) {
         return;
       }
-      if (!resolvedUrl.pathname.toLowerCase().startsWith("/blog")) {
+      const resolvedPath = resolvedUrl.pathname.toLowerCase();
+      if (!resolvedPath.startsWith("/blog") && resolvedPath !== pagePath) {
         return;
       }
       const normalized = normalizeUrl(resolved);
@@ -1025,7 +1167,7 @@ async function extractPostData(postUrl, { listingExcerpt = "", linkRewriter = nu
   );
 
   const title =
-    getFirstText($, [".blog-article__heading", "h1", "article h1"]) ||
+    getFirstText($, [".blog-article__heading", ".mainContent-header h1", "h1", "article h1"]) ||
     getFirstAttr($, ["meta[property='og:title']"], "content");
 
   const htmlTitle =
@@ -1061,13 +1203,17 @@ async function extractPostData(postUrl, { listingExcerpt = "", linkRewriter = nu
   const tags = uniqueStrings(tagValues);
 
   let author =
-    getFirstText($, [".blog-article__header-detail--author .blog-article__detail-text"]) ||
-    getFirstAttr($, ["meta[property='article:author']"], "content");
+    getFirstText($, [
+      ".blog-article__header-detail--author .blog-article__detail-text",
+      ".mainContent-header address.author",
+    ]) || getFirstAttr($, ["meta[property='article:author']"], "content");
   author = author.replace(/^by\s+/i, "").trim();
 
   const rawDate =
     getFirstText($, [".blog-article__header-detail--date .blog-article__detail-text"]) ||
-    getFirstAttr($, ["meta[property='article:published_time']"], "content");
+    getFirstAttr($, ["meta[property='article:published_time']"], "content") ||
+    getFirstAttr($, [".mainContent-header time[datetime]"], "datetime") ||
+    getJsonLdDatePublished($);
 
   const displayDate = parseDisplayDate(rawDate);
 
@@ -1080,7 +1226,7 @@ async function extractPostData(postUrl, { listingExcerpt = "", linkRewriter = nu
   );
   const imageUrl = resolveUrl(resolvedPostUrl, bannerFromStyle || ogImage) || "";
 
-  const bodyContainer = findBodyContainer($);
+  const bodyContainer = findBodyContainer($, { title });
   const bodyHtml = cleanBodyHtml($, bodyContainer, resolvedPostUrl, linkRewriter);
   const bodyText = compactWhitespace(bodyContainer.text());
 
@@ -1215,6 +1361,119 @@ function createPreview(postData) {
   };
 }
 
+// Soro (app.trysoro.com) blogs render client-side from an embed script: the
+// script inlines the article list and each body is fetched from its API.
+function findSoroEmbedUrl($, pageUrl) {
+  const src = getFirstAttr($, ["script[src*='trysoro.com/api/embed/']"], "src");
+  return src ? resolveUrl(pageUrl, src) : null;
+}
+
+function readSoroScriptVar(script, name) {
+  const match = script.match(new RegExp(`var\\s+${name}\\s*=\\s*(.+?);?\\s*$`, "m"));
+  if (!match) {
+    return null;
+  }
+  try {
+    return JSON.parse(match[1].trim().replace(/;$/, "").replace(/^'(.*)'$/, '"$1"'));
+  } catch {
+    return null;
+  }
+}
+
+async function loadSoroBlog(embedUrl) {
+  const script = String(
+    await fetchHtml(embedUrl, { kind: "listing", accept: "application/javascript,*/*" })
+  );
+  const articles = readSoroScriptVar(script, "SORO_ARTICLES");
+  if (!Array.isArray(articles)) {
+    throw new Error(`Could not read the article list from Soro embed ${embedUrl}`);
+  }
+
+  const token = readSoroScriptVar(script, "SORO_TOKEN") || new URL(embedUrl).pathname.split("/").pop();
+  const apiBase = readSoroScriptVar(script, "SORO_API_BASE") || new URL(embedUrl).origin;
+  return { articles, token, apiBase };
+}
+
+async function extractSoroPostData(article, { soro, listingUrl, linkRewriter = null }) {
+  let content = article.content;
+  if (!content) {
+    const response = await fetchHtml(`${soro.apiBase}/api/embed/${soro.token}/article/${article.id}`, {
+      kind: "post",
+      accept: "application/json",
+    });
+    content = (typeof response === "string" ? JSON.parse(response) : response)?.content || "";
+  }
+
+  const sourceUrl = new URL(listingUrl);
+  sourceUrl.search = "";
+  sourceUrl.searchParams.set("post", article.slug);
+
+  const $ = cheerio.load(`<div id="soro-body">${content}</div>`);
+  const bodyContainer = $("#soro-body");
+  const bodyHtml = cleanBodyHtml($, bodyContainer, sourceUrl.toString(), linkRewriter);
+  const bodyText = compactWhitespace(bodyContainer.text());
+  const title = compactWhitespace(article.title);
+  const shortText = truncate(
+    compactWhitespace(article.excerpt) || compactWhitespace(bodyContainer.find("p").first().text()),
+    500
+  );
+
+  return {
+    sourceUrl: sourceUrl.toString(),
+    title: truncate(title, 200),
+    htmlTitle: truncate(title, 200),
+    slug: truncate(slugify(article.slug || title), 200),
+    fullText: bodyHtml || bodyText,
+    shortText,
+    bodyHtml: bodyHtml || bodyText,
+    bodyText,
+    imageAltTag: truncate(title, 200),
+    metaDescription: truncate(shortText, 250),
+    metaKeywords: "",
+    category: "",
+    tags: [],
+    author: "",
+    displayDate: parseDisplayDate(article.isoDate || article.date),
+    imageUrl: article.image || "",
+  };
+}
+
+async function prepareSoroPosts({ embedUrl, listingUrl, maxPosts, locale, fieldMap, linkRewriter }) {
+  const soro = await loadSoroBlog(embedUrl);
+  const articles = soro.articles.slice(0, maxPosts);
+  console.log(`[scraper] Soro blog detected (${embedUrl}): ${soro.articles.length} articles`);
+
+  const posts = [];
+  const scrapeErrors = [];
+  for (const article of articles) {
+    try {
+      const extracted = await extractSoroPostData(article, { soro, listingUrl, linkRewriter });
+      posts.push({
+        sourceUrl: extracted.sourceUrl,
+        extracted,
+        preview: createPreview(extracted),
+        payload: buildSquidexPayload(extracted, { locale, fieldMap }),
+      });
+    } catch (error) {
+      scrapeErrors.push({
+        sourceUrl: `${listingUrl}?post=${article.slug}`,
+        error: error.message || "Failed to extract Soro article.",
+      });
+    }
+  }
+
+  return { discoveredPostCount: articles.length, posts, scrapeErrors };
+}
+
+async function detectSoroEmbedUrl(sourceUrl) {
+  try {
+    const html = await fetchHtml(sourceUrl, { kind: "listing" });
+    return findSoroEmbedUrl(cheerio.load(html), sourceUrl);
+  } catch {
+    return null;
+  }
+}
+
 async function prepareMigrationBatch({
   sourceUrl,
   targetSiteUrl = "",
@@ -1240,14 +1499,24 @@ async function prepareMigrationBatch({
     liveSitemapUrls.forEach((liveUrl) => linkRewriter.rewrite(liveUrl, "sitemap"));
   }
 
-  const { postUrls, excerptByUrl } = await collectBlogPostCards({
-    sourceUrl,
-    maxPosts,
-    maxPages,
-  });
+  const soroEmbedUrl = await detectSoroEmbedUrl(normalizeUrl(sourceUrl) || sourceUrl);
+  const soroBatch = soroEmbedUrl
+    ? await prepareSoroPosts({
+        embedUrl: soroEmbedUrl,
+        listingUrl: normalizeUrl(sourceUrl, { stripQuery: true }) || sourceUrl,
+        maxPosts,
+        locale,
+        fieldMap,
+        linkRewriter,
+      })
+    : null;
 
-  const posts = [];
-  const scrapeErrors = [];
+  const { postUrls, excerptByUrl } = soroBatch
+    ? { postUrls: [], excerptByUrl: new Map() }
+    : await collectBlogPostCards({ sourceUrl, maxPosts, maxPages });
+
+  const posts = soroBatch ? soroBatch.posts : [];
+  const scrapeErrors = soroBatch ? soroBatch.scrapeErrors : [];
 
   for (const postUrl of postUrls) {
     try {
@@ -1286,7 +1555,7 @@ async function prepareMigrationBatch({
   return {
     sourceUrl,
     targetSiteUrl,
-    discoveredPostCount: postUrls.length,
+    discoveredPostCount: soroBatch ? soroBatch.discoveredPostCount : postUrls.length,
     preparedCount: posts.length,
     scrapeErrorCount: scrapeErrors.length,
     scrapeErrors,
